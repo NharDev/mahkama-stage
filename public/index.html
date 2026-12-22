@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>المحكمة العليا: افتح جلسة محاكمة صوتية مع أصحابك</title>
+<meta name="description" content="محكمة عليا على المتصفح: قاضٍ يدير الجلسة، ومحامون ومتهمون وشهود ومحلفون على المنصة، مع صوت مباشر واعتراضات ورفع يد وأدلة وتصويت وحكم نهائي.">
+<meta property="og:title" content="المحكمة العليا">
+<meta property="og:description" content="أنت مطلوب في القاعة. ادخل الجلسة من المتصفح مباشرة.">
+<meta property="og:locale" content="ar_AR">
+<meta name="theme-color" content="#18191c">
+<link rel="icon" href="/icon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Readex+Pro:wght@300;400;500;600;700&display=swap">
+<link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+<main id="home"></main>
+<div id="room" hidden>
+  <header id="top"></header>
+  <section id="court">
+    <div id="now" role="status"></div>
+    <div id="queue"></div>
+    <div id="scene"></div>
+  </section>
+  <aside id="side">
+    <nav id="tabs"></nav>
+    <div id="panel"></div>
+    <form id="chatform" data-form="chat">
+      <select id="chatch" aria-label="القناة"></select>
+      <input id="chattext" maxlength="400" autocomplete="off" placeholder="اكتب رسالة" aria-label="رسالة">
+      <button class="solid">أرسل</button>
+    </form>
+  </aside>
+  <footer id="bar"></footer>
+</div>
+<div id="splash" hidden></div>
+<dialog id="dlg"></dialog>
+<div id="toasts" role="alert"></div>
+<script src="/js/catalog.js"></script>
+<script src="/js/art.js"></script>
+<script src="/js/adpcm.js"></script>
+<script src="/js/voice.js"></script>
+<script src="/js/app.js"></script>
+</body>
+</html>
