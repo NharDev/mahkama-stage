@@ -84,9 +84,28 @@ const newKeys = () => Object.fromEntries(Object.keys(ROLES).filter((r) => r !== 
 
 const lookOf = (n) => (Number.isInteger(n) && n >= 0 && n < 1e6 ? n : crypto.randomInt(1e5));
 
+/** معرّف مؤقت من خمسة أرقام، لا يتكرر بين الموجودين في الموقع الآن، ويزول بمغادرة القاعة. */
+function tempId() {
+  let t;
+  do t = String(crypto.randomInt(10000, 100000)); while ([...rooms.values()].some((r) => r.players.some((p) => p.tid === t)));
+  return t;
+}
+const FRAMES = new Set(['', 'gold', 'ice', 'fire', 'royal', 'rainbow']);
+/** الشكل: لون الاسم والإطار والصورة المرفوعة. ما كان ناقصًا أو غير صالح يبقى كما هو. */
+function restyle(p, d) {
+  if (Number.isInteger(d.look) && d.look >= 0 && d.look < 1e6) p.look = d.look;
+  if (d.color === '' || /^#[0-9a-f]{6}$/i.test(d.color)) p.color = d.color;
+  if (FRAMES.has(d.frame)) p.frame = d.frame;
+  if (d.pic === null) p.pic = null;
+  else if (typeof d.pic === 'string' && d.pic.length < 90_000) {
+    const m = /^data:image\/(jpeg|webp|png);base64,([A-Za-z0-9+/=]+)$/.exec(d.pic);
+    if (m) p.pic = { type: `image/${m[1]}`, data: Buffer.from(m[2], 'base64'), v: uid(4) };
+  }
+}
+
 function addPlayer(room, name, look, role) {
   const p = {
-    id: uid(5), num: room.nextNum++, token: uid(16), name, role,
+    id: uid(5), tid: tempId(), color: '', frame: '', title: '', pic: null, locked: false, num: room.nextNum++, token: uid(16), name, role,
     look: lookOf(look),
     device: '', seenAt: now(), check: 0, afk: 0, gone: false, net: 0,
     connected: true, goneAt: 0, mic: false, silenced: false, warnings: 0, sworn: false, summon: null, objectAt: 0
@@ -106,7 +125,7 @@ function createRoom(d) {
     charge: clean(d.charge, 160),
     caseNo: `${crypto.randomInt(100, 999)}/${new Date().getFullYear()}`,
     phase: 'prep', beforeRecess: null, openedAt: 0,
-    players: [], nextNum: 1, keys: newKeys(), locked: false,
+    players: [], nextNum: 1, later: '', keys: newKeys(), locked: false,
     openFloor: false, silence: false, pausedAt: 0, floor: new Map(),
     stand: null, requests: [], objection: null, evidence: [], shown: null,
     vote: null, votes: [], verdicts: [], log: [], chat: [],
@@ -117,6 +136,7 @@ function createRoom(d) {
   rooms.set(room.code, room);
   const player = addPlayer(room, name, d.look, 'judge');
   player.device = deviceOf(d);
+  restyle(player, d);
   log(room, 'court', `فُتحت القاعة برئاسة ${name}`);
   return { room, player };
 }
@@ -136,21 +156,41 @@ function seatFor(room, d) {
 function sit(room, d, role) {
   const player = addPlayer(room, d.name, d.look, role);
   player.device = d.device;
+  restyle(player, d.style || {});
   log(room, 'join', `دخل ${d.name} القاعة: ${ROLES[role].label}`);
   return player;
 }
-function comeBack(room, p) {
-  Object.assign(p, { connected: true, goneAt: 0, gone: false, net: 0 });
+function comeBack(room, p, d) {
+  Object.assign(p, { hold: 0, mic: d.mic === true, connected: true, goneAt: 0, gone: false, net: 0 });
   here(p);
   return { room, player: p, returned: true };
 }
 
+/**
+ * موعد محجوز: كل بياناته في الرابط [العنوان، التهمة، القاضي، الوقت بالثواني، بصمة سر القاضي].
+ * القاضي يفتح القاعة متى شاء، وإن تأخر عشر دقائق عن الموعد فتحها أول الواصلين.
+ */
+function joinLater(d) {
+  let v;
+  try { v = JSON.parse(Buffer.from(String(d.later).slice(0, 2000), 'base64url').toString('utf8')); } catch { v = null; }
+  if (!Array.isArray(v) || !clean(v[0], 80) || !(v[3] > 0) || !/^[a-f0-9]{16}$/.test(v[4])) return err('رابط الموعد غير صحيح.');
+  const id = crypto.createHash('sha256').update(String(d.later)).digest('hex');
+  const open = [...rooms.values()].find((r) => r.later === id);
+  if (open) return joinRoom({ ...d, later: null, code: open.code });
+  const host = crypto.createHash('sha256').update(String(d.host || '')).digest('hex').startsWith(v[4]);
+  if (!host && now() < v[3] * 1000 + 10 * 60_000) return { error: 'القاضي لم يفتح القاعة بعد.', code: 'not_open' };
+  const r = createRoom({ ...d, title: v[0], charge: v[1] });
+  if (r.room) r.room.later = id;
+  return r;
+}
+
 function joinRoom(d) {
+  if (d.later) return joinLater(d);
   const room = rooms.get(clean(d.code, 8).toUpperCase());
   if (!room) return { error: 'لا توجد محكمة بهذا الرمز.', code: 'no_room' };
   if (d.token) {
     const back = room.players.find((p) => p.token === d.token);
-    if (back) return comeBack(room, back);
+    if (back) return comeBack(room, back, d);
   }
   const name = clean(d.name, 24);
   if (!name) return { error: 'اكتب اسمك أولًا.', code: 'need_name' };
@@ -158,8 +198,8 @@ function joinRoom(d) {
   const twins = device ? room.players.filter((p) => p.device === device) : [];
   // نفس الجهاز ونفس الاسم والمقعد فارغ: هو نفسه عاد
   const mine = twins.find((p) => !p.connected && p.name === name);
-  if (mine) return comeBack(room, mine);
-  const ask = { name, look: lookOf(d.look), key: d.key, device };
+  if (mine) return comeBack(room, mine, d);
+  const ask = { name, look: lookOf(d.look), key: d.key, device, style: { color: d.color, frame: d.frame, pic: d.pic } };
   const s = seatFor(room, ask);
   if (s.error) return s;
   let why = '';
@@ -259,7 +299,8 @@ function patrol(room, t) {
 // ------------------------------------------------------------------ من يتكلم ومن يسمع
 
 function canSpeak(room, p) {
-  if (!p || !p.connected) return false;
+  // hold: الخادم أُعيد للتو والمتكلم في طريق عودته، فلا نقطع صوته المباشر
+  if (!p || !(p.connected || p.hold > now())) return false;
   if (p.role === 'judge') return true;
   if (p.role === 'audience') return false; // الجمهور يستمع، ولا يتكلم إلا بعد أن يلبّي استدعاء
   if (p.silenced || p.afk || room.silence) return false;
@@ -420,7 +461,7 @@ const presidentActs = {
     }
     if (d.phase === 'closed' && room.vote) closeVote(room);
     log(room, 'phase', from === 'recess' && d.phase === room.beforeRecess ? `استؤنفت الجلسة: ${PHASES[d.phase]}` : PHASES[d.phase]);
-    emit(room, 'fx', { kind: 'phase', label: PHASES[d.phase] });
+    emit(room, 'fx', { kind: from === 'prep' && d.phase === 'opening' ? 'opening' : 'phase', label: PHASES[d.phase] });
     return OK;
   },
   gavel(room) {
@@ -712,9 +753,9 @@ const playerActs = {
     p.mic = d.on === true;
     return OK;
   },
-  look(room, p, d) {
-    if (!Number.isInteger(d.look) || d.look < 0 || d.look >= 1e6) return null;
-    p.look = d.look;
+  style(room, p, d) {
+    if (p.locked) return err('شكلك مثبّت من الإدارة.');
+    restyle(p, d);
     return OK;
   },
   hand(room, p, d) {
@@ -830,6 +871,54 @@ function act(room, p, type, d) {
   return err('هذا الإجراء لرئيس المحكمة فقط.');
 }
 
+// ------------------------------------------------------------------ الإدارة
+
+const picUrl = (room, p) => (p.pic ? `/p/${room.code}/${p.id}/${p.pic.v}` : '');
+const adminList = () => [...rooms.values()].map((r) => ({
+  code: r.code, title: r.title, court: r.court, charge: r.charge, phase: PHASES[r.phase],
+  players: r.players.map((p) => ({ id: p.id, tid: p.tid, name: p.name, role: p.role, look: p.look, color: p.color, frame: p.frame, title: p.title, pic: picUrl(r, p), locked: p.locked, on: p.connected }))
+}));
+const adminActs = {
+  edit(room, t, d) {
+    const name = clean(d.name, 24) || t.name;
+    if (room.players.some((p) => p !== t && p.name === name)) return err('هذا الاسم مستخدم في القاعة.');
+    if (d.role && d.role !== t.role && t.role !== 'judge') { const r = presidentActs.role(room, null, { id: t.id, role: d.role }); if (r && r.error) return r; }
+    if (name !== t.name) {
+      log(room, 'court', `غيّرت الإدارة اسم ${t.name} إلى ${name}`);
+      t.name = name;
+      for (const x of room.chat.concat(room.evidence)) if (x.by === t.id) x.name = name;
+      for (const v of room.verdicts) if (v.playerId === t.id) v.name = name;
+      if (room.objection && room.objection.by === t.id) room.objection.name = name;
+      if (room.vote && room.vote.names.has(t.id)) room.vote.names.set(t.id, name);
+      for (const p of room.players) emit(room, 'history', history(room, p), p.id);
+    }
+    restyle(t, d);
+    t.title = clean(d.title, 24);
+    t.locked = d.lock === true;
+    emit(room, 'identity', { name, look: t.look, color: t.color, frame: t.frame, pic: t.pic ? `data:${t.pic.type};base64,${t.pic.data.toString('base64')}` : null }, t.id);
+    return OK;
+  },
+  kick: (room, t) => expel(room, t, 'بقرار الإدارة'),
+  judge(room, t) {
+    if (t.role === 'judge' || !t.connected) return err('هذا الشخص غير متصل أو هو القاضي أصلًا.');
+    handOver(room, t, 'بقرار الإدارة');
+    return OK;
+  }
+};
+function adminDo(room, op, d) {
+  if (op === 'case') return presidentActs.edit_case(room, null, d);
+  if (op === 'say') { const text = clean(d.text, 160); if (text) emit(room, 'fx', { kind: 'announce', text }); return OK; }
+  if (op === 'close') {
+    for (const p of room.players) emit(room, 'kicked', { why: 'أنهت الإدارة الجلسة' }, p.id);
+    for (const w of [...room.waiting]) refuse(room, w, 'انتهت الجلسة.');
+    room.players = [];
+    rooms.delete(room.code);
+    return OK;
+  }
+  const t = byId(room, d.id);
+  return t && has(adminActs, op) ? adminActs[op](room, t, d) : err('لم يعد هذا الشخص في القاعة.');
+}
+
 function disconnect(room, p) {
   p.connected = false;
   p.goneAt = now();
@@ -879,7 +968,7 @@ function view(room, me) {
     openFloor: room.openFloor, silence: room.silence, pausedAt: room.pausedAt, stand: room.stand,
     objection: room.objection, shown: room.shown,
     players: room.players.map((p) => ({
-      id: p.id, num: p.num, name: p.name, role: p.role, look: p.look, on: p.connected, mic: p.mic,
+      id: p.id, tid: p.tid, num: p.num, name: p.name, role: p.role, look: p.look, color: p.color, frame: p.frame, title: p.title, pic: picUrl(room, p), on: p.connected, mic: p.mic,
       speak: canSpeak(room, p), floor: room.floor.get(p.id) || null, silenced: p.silenced, warnings: p.warnings,
       afk: !!p.afk, net: p.net, twin: isChief && !!p.device && room.players.some((x) => x !== p && x.device === p.device),
       sworn: p.sworn, summoned: !!p.summon, hand: (room.requests.find((r) => r.by === p.id) || {}).kind || null
@@ -893,7 +982,7 @@ function view(room, me) {
     vote: v && { id: v.id, kind: v.kind, question: v.question, options: v.options, secret: v.secret, rule: v.rule, who: v.who, endsAt: v.endsAt, cast: v.ballots.size, total: v.voters.length },
     votes: room.votes, verdicts: room.verdicts, keys: isChief ? room.keys : null,
     me: {
-      id: me.id, role: me.role, summon: me.summon, check: me.check, afk: !!me.afk, speak: canSpeak(room, me), object: canObject(room, me),
+      id: me.id, role: me.role, locked: me.locked, summon: me.summon, check: me.check, afk: !!me.afk, speak: canSpeak(room, me), object: canObject(room, me),
       hear: canHear(room, me), channels: Object.keys(CHANNELS).filter((c) => CHANNELS[c](me)),
       canVote: !!v && v.voters.includes(me.id), ballot: v && v.ballots.has(me.id) ? v.ballots.get(me.id) : null
     }
@@ -907,4 +996,4 @@ function sweep() {
   }
 }
 
-module.exports = { rooms, ROLES, PHASES, OBJECTIONS, HANDS, DECISIONS, createRoom, joinRoom, cancelWait, act, disconnect, leave, tick, view, history, canSpeak, canHear, sweep };
+module.exports = { rooms, ROLES, PHASES, OBJECTIONS, HANDS, DECISIONS, createRoom, joinRoom, cancelWait, act, disconnect, leave, tick, view, history, canSpeak, canHear, sweep, adminList, adminDo };

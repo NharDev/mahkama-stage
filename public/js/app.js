@@ -30,6 +30,12 @@ const store = {
 let myLook = store.get('look');
 if (!Number.isInteger(myLook) || myLook < 0 || myLook >= Art.COUNT) myLook = Math.floor(Math.random() * 8);
 
+const setLook = (n) => { myLook = n; store.set('look', n); };
+const wsReady = () => !!ws && ws.readyState === 1;
+/** صورة الشخص: المرفوعة أو الافتراضية، مع إطارها. */
+const face = (p) => (p.pic ? `<img class="pfp ${p.frame ? `fr-${p.frame}` : ''}" src="${esc(p.pic)}" alt="">` : Art.pfp(p.look, p.frame ? `fr-${p.frame}` : ''));
+const nameTag = (p, more = '') => `<b${p.color ? ` style="color:${p.color}"` : ''}>${esc(p.name)}${more}</b>`;
+
 const say = (type, payload = {}) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type, payload })); else toast('انقطع الاتصال، نحاول الآن.'); };
 const chief = () => S && S.me.role === 'judge';
 const byId = (id) => S.players.find((p) => p.id === id);
@@ -61,17 +67,19 @@ function connect(then) {
   beatAt = 0;
   ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`);
   ws.binaryType = 'arraybuffer';
-  ws.onopen = () => { retry = 0; then && then(); };
+  ws.onopen = () => { retry = 0; if (Admin.key) say('admin', { key: Admin.key }); then && then(); };
   ws.onmessage = ({ data }) => {
     if (typeof data !== 'string') return Voice.receive(data);
     const { type, payload } = JSON.parse(data);
     if (on[type]) on[type](payload);
   };
-  ws.onclose = () => {
+  ws.onclose = (e) => {
+    const update = !!e && e.code === 4001; // الخادم يتحدّث، والمحكمة محفوظة عنده
     if (waiting) { const { code } = waiting; waiting = null; home(code); return toast('انقطع الاتصال أثناء الانتظار، جرّب مرة ثانية.'); }
     if (!session) return;
     document.body.classList.add('offline');
-    setTimeout(() => connect(() => say('join', { code: session.code, token: session.token, device: Prefs.device })), Math.min(8000, 700 * 2 ** retry++));
+    if (update) document.body.classList.add('updating');
+    setTimeout(() => connect(() => say('join', { code: session.code, token: session.token, device: Prefs.device, keep: true, mic: wantMic })), update ? 500 + Math.random() * 700 : Math.min(8000, 700 * 2 ** retry++));
   };
 }
 /** نبضة من جهة المتصفح: إذا لم يرد الخادم 15 ثانية فالاتصال ميت ولو بدا مفتوحًا، فنعيده. */
@@ -113,7 +121,7 @@ function quit(text) {
   if ($('#dlg').open) $('#dlg').close();
   $('#splash').hidden = true;
   history.replaceState(null, '', '/');
-  document.body.classList.remove('offline');
+  document.body.classList.remove('offline', 'updating');
   home();
   if (text) toast(text);
 }
@@ -124,12 +132,14 @@ const on = {
   refused(d) { const { code } = waiting || {}; waiting = null; home(code); toast(d.text); },
   joined(d) {
     waiting = null;
-    session = d;
-    document.body.classList.remove('offline');
-    store.set('session', d, sessionStorage);
-    store.set('seat', d);
+    session = { code: d.code, token: d.token };
+    document.body.classList.remove('offline', 'updating');
+    $('#update').hidden = d.build === CATALOG.BUILD;
+    store.set('session', session, sessionStorage);
+    store.set('seat', session);
     history.replaceState(null, '', `/s/${d.code}`);
     if (wantMic) say('mic', { on: true });
+    Voice.rejoin();
   },
   state(s) {
     const first = !S;
@@ -140,6 +150,7 @@ const on = {
     if (first) { $('#home').hidden = true; $('#home').innerHTML = ''; $('#room').hidden = false; if (chief()) tab = 'people'; }
     Voice.sync(s);
     render();
+    if (first && store.get('micback', sessionStorage)) { store.del('micback', sessionStorage); toggleMic(); }
     if (first && chief() && s.players.length === 1) openDialog('invite');
   },
   history(h) { logs = h.log; chats = h.chat; if (S) panel(); },
@@ -153,6 +164,7 @@ const on = {
   peer_reset: (d) => { Voice.reset(d.id); if (S) Voice.sync(S); },
   note: (d) => toast(d.text),
   fail(d) {
+    if (d.code === 'not_open') return laterNotOpen();
     toast(d.text);
     if (d.code === 'no_room' || d.code === 'need_name') {
       const code = session && session.code;
@@ -200,6 +212,8 @@ function home(code = (/^\/s\/([A-Za-z0-9]+)/.exec(location.pathname) || [])[1]) 
   $('#room').hidden = true;
   const el = $('#home');
   el.hidden = false;
+  const later = /^\/c\/([\w-]+)/.exec(location.pathname);
+  if (later && !waiting && laterPage(later[1])) return;
   if (waiting) {
     el.innerHTML = `<div class="intro"><h1>${esc(waiting.court)}</h1><p>أنت على باب القاعة. وصل طلبك إلى القاضي، وتدخل فور موافقته.</p></div><div class="desk">${btn('cancel_wait', null, 'ألغِ الطلب', 'ghost')}</div>`;
     return;
@@ -211,12 +225,12 @@ function home(code = (/^\/s\/([A-Za-z0-9]+)/.exec(location.pathname) || [])[1]) 
   const back = seat && (!code || seat.code === code) ? `<button type="button" class="ghost wide" data-act="resume">ارجع إلى مقعدك في الجلسة ${esc(seat.code)}</button>` : '';
   const form = code ? 'join' : homeTab;
   el.innerHTML = `<div class="intro"><h1>المحكمة العليا</h1><p>${code ? `وصلك استدعاء إلى الجلسة ${esc(code.toUpperCase())}. اكتب اسمك وادخل.` : 'محكمة بالصوت مع أصحابك: قاضٍ ومحامون وشهود وحكم.'}</p></div>
-  <div class="desk">${code ? '' : `<div class="switch">${[['create', 'افتح محكمة'], ['code', 'عندي رمز']].map(([k, l]) => `<button type="button" data-act="hometab" data-t="${k}" aria-pressed="${k === homeTab}">${l}</button>`).join('')}</div>`}
+  <div class="desk">${code ? '' : `<div class="switch">${[['create', 'افتح محكمة'], ['later', 'لوقت لاحق'], ['code', 'عندي رمز']].map(([k, l]) => `<button type="button" data-act="hometab" data-t="${k}" aria-pressed="${k === homeTab}">${l}</button>`).join('')}</div>`}
   ${form === 'join' ? `<form data-form="join"><input type="hidden" name="code" value="${esc(code)}"><input type="hidden" name="key" value="${esc(key)}">${me}<button class="solid wide">ادخل القاعة</button></form>`
     : form === 'code' ? '<form data-form="code"><input name="code" required maxlength="5" minlength="5" autocapitalize="characters" autocomplete="off" dir="ltr" class="code" aria-label="رمز الجلسة" placeholder="ABCDE"><button class="solid wide">التالي</button></form>'
-      : `<form data-form="create">${me}<label>عنوان القضية<input name="title" maxlength="80" placeholder="قضية سرقة الشاحن"></label><label>التهمة (اختياري)<input name="charge" maxlength="160" placeholder="أخذ الشاحن ولم يُعِده"></label><button class="solid wide">افتح الجلسة وأنت القاضي</button></form>`}
+      : form === 'later' ? laterForm(me) : `<form data-form="create">${me}<label>عنوان القضية<input name="title" maxlength="80" placeholder="قضية سرقة الشاحن"></label><label>التهمة (اختياري)<input name="charge" maxlength="160" placeholder="أخذ الشاحن ولم يُعِده"></label><button class="solid wide">افتح الجلسة وأنت القاضي</button></form>`}
   ${back}${code ? '<button type="button" class="link" data-act="fresh">أريد فتح محكمة جديدة</button>' : ''}</div>
-  <div class="foot">${btn('dlg', 'gear', 'الإعدادات', 'link', 'data-kind="sound"')}</div>`;
+  <div class="foot">${btn('dlg', 'gear', 'الإعدادات', 'link', 'data-kind="sound"')}${Admin.key ? btn('admin', 'shield', 'لوحة الأدمن', 'link') : ''}</div>`;
 }
 
 // ------------------------------------------------------------------ القاعة
@@ -248,7 +262,7 @@ function top_() {
   const ic = (act, i, l, d) => btn(act, i, l, 'ic', `title="${l}" ${d}`);
   paint($('#top'), `<div class="brand"><div><h1>${esc(S.title)}</h1><p>${esc(S.court)}، رقم ${esc(S.caseNo)}</p></div>${c ? ic('dlg', 'edit', 'القضية', 'data-kind="case"') : ''}</div>
   <div class="tools"><b class="phase">${S.phase !== 'prep' && S.phase !== 'closed' ? '<i></i>' : ''}${PHASES[S.phase]}</b>
-  ${btn('dlg', 'summon', c ? 'استدعاء' : 'دعوة', 'solid', 'data-kind="invite"')}${ic('dlg', 'gear', 'الإعدادات', 'data-kind="sound"')}${ic('dlg', 'leave', 'خروج', 'data-kind="leave"')}</div>`);
+  ${btn('dlg', 'summon', c ? 'استدعاء' : 'دعوة', 'solid', 'data-kind="invite"')}${Admin.key ? ic('admin', 'crown', 'لوحة الأدمن', '') : ''}${ic('dlg', 'gear', 'الإعدادات', 'data-kind="sound"')}${ic('dlg', 'leave', 'خروج', 'data-kind="leave"')}</div>`);
 }
 
 function nowLine() {
@@ -284,7 +298,7 @@ function queue() {
     if (!p) return '';
     const what = r.kind === 'role' ? `يطلب أن يكون: ${ROLES[r.role].label}` : HANDS[r.kind];
     const yes = r.kind === 'role' ? btn('req', null, 'وافق', 'yes', `data-id="${r.id}"`) : p.role === 'audience' ? btn('req', null, 'استدعِه', 'yes', `data-id="${r.id}"`) : [[60, 'دقيقة'], [180, '3 دقائق'], [0, 'بلا وقت']].map(([s, l]) => btn('req', null, l, 'yes', `data-id="${r.id}" data-s="${s}"`)).join('');
-    return `<li><div class="face">${Art.pfp(p.look)}</div><p><b>${esc(p.name)}</b> ${what}${r.note ? `<span>${esc(r.note)}</span>` : ''}</p><div>${yes}${btn('req_no', null, 'لاحقًا', 'ghost', `data-id="${r.id}"`)}</div></li>`;
+    return `<li><div class="face">${face(p)}</div><p><b>${esc(p.name)}</b> ${what}${r.note ? `<span>${esc(r.note)}</span>` : ''}</p><div>${yes}${btn('req_no', null, 'لاحقًا', 'ghost', `data-id="${r.id}"`)}</div></li>`;
   });
   const ev = S.evidence.filter((e) => e.status === 'pending').map((e) => `<li><div class="face">${e.image ? `<img src="/e/${S.code}/${e.id}" alt="">` : icon('file')}</div><p><b>${esc(e.name)}</b> يقدّم دليلًا<span>${esc(e.title)}</span></p><div>${btn('see', null, 'عاين', 'ghost', `data-id="${e.id}"`)}${btn('ev_rule', null, 'اقبله', 'yes', `data-id="${e.id}" data-v="1"`)}${btn('ev_rule', null, 'ارفضه', 'no', `data-id="${e.id}"`)}</div></li>`);
   paint($('#queue'), door.length + reqs.length + ev.length ? `<ul data-scroll>${door.concat(reqs, ev).join('')}</ul>` : '');
@@ -295,8 +309,8 @@ function seat(p) {
   const v = S.verdicts.findLast((x) => x.playerId === p.id);
   const state = !p.on ? 'غير متصل' : p.afk ? 'AFK' : p.summoned ? 'وصله استدعاء' : '';
   return `<button type="button" class="seat ${p.role}${p.on && !p.afk ? '' : ' away'}${p.speak && !p.silenced ? ' can' : ''}" data-act="person" data-id="${p.id}" data-k="p${p.id}" data-num="${p.num}">
-    <span class="halo">${Art.pfp(p.look)}${badge}${v ? `<em class="stamp ${v.decision}">${v.label}</em>` : ''}</span>
-    <span class="plate"><b>${esc(p.name)}${p.id === S.me.id ? ' (أنت)' : ''}</b><small>${S.stand === p.id ? 'شاهد على المنصة' : ROLES[p.role].label}${p.sworn ? '، أقسم' : ''}</small>${state ? `<small class="st">${state}</small>` : ''}</span></button>`;
+    <span class="halo">${face(p)}${badge}${v ? `<em class="stamp ${v.decision}">${v.label}</em>` : ''}</span>
+    <span class="plate">${nameTag(p, p.id === S.me.id ? ' (أنت)' : '')}${p.title ? `<em class="ttl">${esc(p.title)}</em>` : ''}<small>${S.stand === p.id ? 'شاهد على المنصة' : ROLES[p.role].label}${p.sworn ? '، أقسم' : ''}</small>${state ? `<small class="st">${state}</small>` : ''}</span></button>`;
 }
 /** منصة واحدة بترتيب الأدوار، والجمهور تحتها. الأدوار الفارغة كلها خلف زر استدعاء واحد. */
 function scene() {
@@ -337,7 +351,7 @@ function panel() {
   } else {
     html = (chief() ? `<div class="two">${btn('roll', 'people', S.rolling ? 'التفقّد جارٍ' : 'تفقّد الكل', 'ghost', S.rolling ? 'disabled' : '')}${btn('dlg', 'shield', 'الحارس', 'ghost', 'data-kind="guard"')}</div>` : '') + Object.keys(ROLES).map((r) => {
       const l = S.players.filter((p) => p.role === r);
-      return l.length ? `${chief() && r !== 'judge' ? '' : `<h4>${ROLES[r].label}</h4>`}${l.map((p) => `<div class="pair"><button type="button" class="row${p.on && !p.afk ? '' : ' away'}" data-act="person" data-id="${p.id}" data-k="r${p.id}" data-num="${p.num}"><span class="face">${Art.pfp(p.look)}</span><span class="nm"><b>${esc(p.name)}</b><small>${[p.on ? (p.afk ? 'AFK' : '') : 'غير متصل', p.twin ? 'جهاز مشترك' : '', p.warnings ? `إنذارات: ${p.warnings}` : ''].filter(Boolean).join('، ')}</small></span>${p.silenced ? icon('quiet') : p.hand ? icon('hand') : p.mic ? icon('mic') : ''}${p.on ? `<i class="net n${p.net}" role="img" aria-label="${NET[p.net]}" title="${NET[p.net]}"></i>` : ''}</button>${chief() && r !== 'judge' ? `<select data-change="setrole" data-id="${p.id}" aria-label="رتبة ${esc(p.name)}">${options(roleNames(), r)}</select>` : ''}</div>`).join('')}` : '';
+      return l.length ? `${chief() && r !== 'judge' ? '' : `<h4>${ROLES[r].label}</h4>`}${l.map((p) => `<div class="pair"><button type="button" class="row${p.on && !p.afk ? '' : ' away'}" data-act="person" data-id="${p.id}" data-k="r${p.id}" data-num="${p.num}"><span class="face">${face(p)}</span><span class="nm">${nameTag(p)}<small>${[`<bdi>#${p.tid}</bdi>`, p.on ? (p.afk ? 'AFK' : '') : 'غير متصل', p.twin ? 'جهاز مشترك' : '', p.warnings ? `إنذارات: ${p.warnings}` : ''].filter(Boolean).join('، ')}</small></span>${p.silenced ? icon('quiet') : p.hand ? icon('hand') : p.mic ? icon('mic') : ''}${p.on ? `<i class="net n${p.net}" role="img" aria-label="${NET[p.net]}" title="${NET[p.net]}"></i>` : ''}</button>${chief() && r !== 'judge' ? `<select data-change="setrole" data-id="${p.id}" aria-label="رتبة ${esc(p.name)}">${options(roleNames(), r)}</select>` : ''}</div>`).join('')}` : '';
     }).join('');
   }
   paint(el, html);
@@ -442,9 +456,9 @@ const dialogs = {
   person({ id }) {
     const p = byId(id);
     if (!p) return '<p>غادر القاعة.</p>';
-    const head = `<div class="who"><span class="face">${Art.pfp(p.look)}</span><div><h2>${esc(p.name)}</h2><p>${ROLES[p.role].label}${p.warnings ? `، إنذارات: ${p.warnings} من 3` : ''}</p></div></div>`;
+    const head = `<div class="who"><span class="face">${face(p)}</span><div><h2>${esc(p.name)}</h2><p>${ROLES[p.role].label}، <bdi>#${p.tid}</bdi>${p.warnings ? `، إنذارات: ${p.warnings} من 3` : ''}</p></div></div>`;
     const d = `data-id="${p.id}"`;
-    if (p.id === S.me.id) return `${head}${lookPicker()}<div class="acts">${btn('savelook', null, 'احفظ الشكل', 'solid')}</div>`;
+    if (p.id === S.me.id) return head + dialogs.me(p);
     if (S.me.role === 'bailiff' && !['judge', 'associate', 'bailiff'].includes(p.role)) return `${head}<div class="grid">${btn('silence_one', null, p.silenced ? 'ألغِ الكتم' : 'اكتمه', 'ghost', `${d} data-v="${p.silenced ? '' : 1}"`)}</div>`;
     const route = Voice.route(p.id);
     const vol = slider('صوته عندك أنت', Voice.volume(p.id), 0, 100, 5, '%', `data-volume="${p.id}"`) + (route ? `<p class="hint">${route}</p>` : '');
@@ -471,6 +485,7 @@ function openDialog(kind, args = {}) {
   d.dataset.kind = kind;
   const must = kind === 'summoned' || kind === 'oath';
   d.innerHTML = (must ? '' : `<button type="button" class="closex" data-act="close" aria-label="أغلق">${icon('x')}</button>`) + dialogs[kind](args);
+  d.classList.toggle('big-dlg', kind.startsWith('adm'));
   if (!d.open) d.showModal();
   d.scrollTo({ top: 0, behavior: 'instant' });
   if (opened[kind]) opened[kind]();
@@ -560,11 +575,11 @@ const acts = {
     try { await navigator.clipboard.writeText(url); toast(`نُسخ رابط ${d.role ? ROLES[d.role].label : 'الجمهور'}.`); } catch { prompt('انسخ الرابط', url); }
   },
   look(d) {
-    myLook = +d.n;
-    store.set('look', myLook);
+    setLook(+d.n);
+    if (store.get('style')) store.set('style', { ...store.get('style'), pic: null });
     document.querySelectorAll('.look button').forEach((b) => b.setAttribute('aria-pressed', +b.dataset.n === myLook));
   },
-  savelook: send('look', () => ({ look: myLook })),
+  update() { if (Voice.on) store.set('micback', true, sessionStorage); location.reload(); },
   resume() { const s = store.get('seat'); if (s) { session = s; enter('join', s); } },
   hometab(d) { homeTab = d.t; home(); },
   fresh() { history.replaceState(null, '', '/'); home(); }
@@ -594,8 +609,8 @@ document.addEventListener('change', (e) => {
 $('#panel').addEventListener('focusout', () => setTimeout(() => { if (S) panel(); }));
 
 const forms = {
-  create(f) { store.set('name', f.name); enter('create', { ...f, look: myLook }); },
-  join(f) { store.set('name', f.name); enter('join', { ...f, look: myLook }); },
+  create(f) { store.set('name', f.name); enter('create', { ...f, ...myCard() }); },
+  join(f) { store.set('name', f.name); enter('join', { ...f, ...myCard() }); },
   code(f) { history.replaceState(null, '', `/s/${encodeURIComponent(f.code.toUpperCase())}`); home(); },
   chat(f, form) {
     const text = $('#chattext').value.trim();
@@ -636,8 +651,11 @@ Voice.onlevel = (t) => { selfTalking = t; if (t) active(true); };
 
 // ------------------------------------------------------------------ البداية
 
-const saved = store.get('session', sessionStorage);
-if (saved && location.pathname.toUpperCase() === `/S/${saved.code}`) {
-  session = saved;
-  connect(() => say('join', { ...saved, device: Prefs.device }));
-} else home();
+/** يستدعيها extra.js بعد أن يكتمل تحميل كل الملفات. */
+function start() {
+  const saved = store.get('session', sessionStorage);
+  if (saved && location.pathname.toUpperCase() === `/S/${saved.code}`) {
+    session = saved;
+    connect(() => say('join', { ...saved, device: Prefs.device }));
+  } else home();
+}

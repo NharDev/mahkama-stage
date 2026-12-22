@@ -171,9 +171,11 @@ const Voice = (() => {
   api.sync = (state) => {
     room = state;
     for (const p of state.players) nums.set(p.num, p.id);
+    // من انقطع عن الخادم قد يبقى صوته المباشر موصولًا، فلا نغلقه ما دام مقعده محفوظًا
+    const seats = new Map(state.players.map((p) => [p.id, p]));
     const here = new Map(state.players.filter((p) => p.on && p.id !== state.me.id).map((p) => [p.id, p]));
-    for (const [id, g] of [...gets]) { const p = here.get(id); if (p && p.mic) applyGet(id, g); else closeGet(id); }
-    for (const id of [...sends.keys()]) if (!mic || !here.has(id)) closeSend(id);
+    for (const [id, g] of [...gets]) { const p = seats.get(id); if (p && (p.mic || !p.on)) applyGet(id, g); else closeGet(id); }
+    for (const id of [...sends.keys()]) if (!mic || !seats.has(id)) closeSend(id);
     if (!mic) return;
     mic.track.enabled = state.me.speak;
     if (!state.players.some((p) => p.id === state.me.id && p.mic)) return;
@@ -184,6 +186,8 @@ const Voice = (() => {
   };
   /** شخص أعاد فتح صفحته: اتصالاته القديمة ماتت. */
   api.reset = (id) => { closeSend(id); closeGet(id); };
+  /** اتصال جديد بالخادم: نخبره من جديد بمن يحتاج صوتنا عبره. */
+  api.rejoin = () => { for (const [id, s] of sends) if (s.relay) api.relay(id, true); };
   api.route = (id) => (gets.get(id)?.pc.connectionState === 'connected' ? 'صوته يصلك باتصال مباشر.' : performance.now() - (heard.get([...nums].find(([, x]) => x === id)?.[0]) || -1e9) < 60_000 ? 'صوته يصلك عبر الخادم لأن شبكة أحدكما تمنع الاتصال المباشر، وقد يتأخر.' : '');
   api.stats = () => ({ engine: mic && mic.engine, sends: [...sends.values()].map((s) => [s.pc.connectionState, s.relay]), gets: [...gets.values()].map((g) => [g.pc.connectionState, g.audio.muted]) });
 
@@ -418,7 +422,11 @@ const Sfx = (() => {
     timeup() { tone(740, 0, 0.14, 0.12); tone(740, 0.2, 0.14, 0.12); },
     warn() { tone(180, 0, 0.4, 0.22, 'square', 150); }
   };
+  sounds.tick = () => { tone(70, 0, 0.22, 0.5, 'sine', 45); tone(1500, 0, 0.04, 0.05, 'square'); };
+  sounds.step = () => { knock(0, 0.35); tone(110, 0, 0.5, 0.2, 'triangle', 80); };
+  sounds.doors = () => { tone(48, 0, 2.2, 0.5, 'sine', 70); tone(73, 0.3, 2.4, 0.16, 'sawtooth', 98); tone(147, 1.1, 2, 0.12, 'triangle', 196); tone(220, 1.5, 2, 0.08, 'triangle', 294); };
   sounds.oath = sounds.summon;
+  sounds.announce = sounds.summon;
   sounds.check = () => { sounds.timeup(); };
   sounds.knock = () => { knock(0, 0.6); knock(0.18, 0.6); };
   return { play(k) { if (sounds[k] && navigator.userActivation?.hasBeenActive !== false) { ready(); sounds[k](); } } };

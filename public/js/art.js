@@ -16,9 +16,9 @@ const Art = (() => {
       <path fill-rule="evenodd" d="M50 14c9 0 14 3 20 7s13 9 15 17-1 11 0 17-5 11-10 16-9 12-17 13-10-3-17-1-13-5-18-10-10-10-9-18-2-11 1-18 7-13 14-17 12-6 21-6zm0 23a13 13 0 100 26 13 13 0 000-26z" fill="${top}"/><path d="M50 63a13 13 0 01-13-13 13 13 0 0026 0 13 13 0 01-13 13z" fill="${dark}"/>${bits}`;
   }
   const person = ([bg, fg]) => `<rect width="100" height="100" fill="${bg}"/><circle cx="50" cy="39" r="18" fill="${fg}"/><path d="M14 100c0-24 15-36 36-36s36 12 36 36z" fill="${fg}"/>`;
-  function pfp(look) {
+  function pfp(look, cls = '') {
     const n = look % COUNT;
-    return `<svg class="pfp" viewBox="0 0 100 100" aria-hidden="true">${n < DONUTS.length ? donut(DONUTS[n], n) : person(PEOPLE[n - DONUTS.length])}</svg>`;
+    return `<svg class="pfp ${cls}" viewBox="0 0 100 100" aria-hidden="true">${n < DONUTS.length ? donut(DONUTS[n], n) : person(PEOPLE[n - DONUTS.length])}</svg>`;
   }
 
   const I = {
@@ -42,6 +42,7 @@ const Art = (() => {
     doc: '<path d="M6 3h12v18l-3-2-3 2-3-2-3 2zM9 8h6M9 12h6"/>',
     gear: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.200"/><circle cx="9" cy="17" r="2.200"/>',
     shield: '<path d="M12 3l8 3v6c0 5-3.500 8-8 9-4.500-1-8-4-8-9V6zM8.500 12l2.500 2.500 4.500-5"/>',
+    crown: '<path d="M3 8l4.500 4L12 5l4.500 7L21 8l-2 11H5z"/>',
     plus: '<path d="M12 5v14M5 12h14"/>',
     people: '<circle cx="9" cy="8" r="3.500"/><path d="M2.500 20c0-4 3-6 6.500-6s6.500 2 6.500 6M16 5a3.500 3.500 0 010 6.500M18 14.500c2.500.8 3.500 2.800 3.500 5.500"/>'
   };

@@ -5,7 +5,9 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const { WebSocketServer } = require('ws');
+const crypto = require('crypto');
 const court = require('./src/court');
+const move = require('./src/move');
 
 const gzip = require('util').promisify(zlib.gzip);
 
@@ -15,8 +17,14 @@ const TYPES = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.txt': 'text/plain; charset=utf-8', '.xml': 'application/xml; charset=utf-8', '.json': 'application/json', '.wasm': 'application/wasm'
 };
+// بصمة مفتاح الأدمن فقط. المفتاح نفسه في متصفح صاحب الموقع وحده.
+const ADMIN = process.env.ADMIN_HASH || '184067b84cb584a7a445f5bc145e37c7718d7cfa8a7f9434a1f50176309bbbe2';
+const isAdmin = (key) => crypto.timingSafeEqual(crypto.createHash('sha256').update(String(key || '')).digest(), Buffer.from(ADMIN, 'hex'));
 const { ROLES, PHASES, OBJECTIONS, HANDS, DECISIONS } = court;
-const CATALOG = `window.CATALOG=${JSON.stringify({ ROLES, PHASES, OBJECTIONS, HANDS, DECISIONS })};`;
+/** يتغير مع كل تحديث للواجهة، فيعرف المتصفح القديم أن هناك نسخة أحدث. */
+const BUILD = ['js/app.js', 'js/extra.js', 'js/voice.js', 'js/settings.js', 'css/style.css', 'index.html'].reduce((h, f) => h.update(fs.readFileSync(path.join(PUBLIC, f))), crypto.createHash('md5')).digest('hex').slice(0, 10);
+const escHtml = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const CATALOG = `window.CATALOG=${JSON.stringify({ BUILD, ROLES, PHASES, OBJECTIONS, HANDS, DECISIONS })};`;
 
 function send(res, status, type, body, extra) {
   res.writeHead(status, { 'Content-Type': type, 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin', 'Cache-Control': 'no-cache', ...extra });
@@ -28,10 +36,19 @@ function origin(req) {
 }
 
 const server = http.createServer((req, res) => {
+  if (req.method === 'POST' && req.url === '/_handoff') return move.receive(req, res, unpark);
   if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, TYPES['.txt'], 'Method Not Allowed');
   let url;
   try { url = decodeURIComponent(req.url.split('?')[0]); } catch { return send(res, 400, TYPES['.txt'], 'Bad Request'); }
-  if (url === '/healthz') return send(res, 200, TYPES['.json'], JSON.stringify({ ok: true, courts: court.rooms.size }));
+  if (url === '/healthz') return send(res, 200, TYPES['.json'], JSON.stringify({ ok: true, courts: court.rooms.size, now: Date.now() }));
+  if (url === '/_boot') return send(res, 200, TYPES['.json'], JSON.stringify({ boot: move.BOOT, courts: court.rooms.size, build: BUILD }), { 'Cache-Control': 'no-store' });
+  const pic = /^\/p\/([A-Z0-9]{5})\/([a-f0-9]{10})\/([a-f0-9]{8})$/.exec(url);
+  if (pic) {
+    const p = (court.rooms.get(pic[1]) || { players: [] }).players.find((x) => x.id === pic[2]);
+    if (!p || !p.pic) return send(res, 404, TYPES['.txt'], 'غير موجود');
+    return send(res, 200, p.pic.type, p.pic.data, { 'Cache-Control': 'private, max-age=86400' });
+  }
+  if (url.startsWith('/c/')) return laterHtml(res, url.slice(3));
   if (url === '/js/catalog.js') return send(res, 200, TYPES['.js'], CATALOG);
   if (url === '/robots.txt') return send(res, 200, TYPES['.txt'], `User-agent: *\nDisallow: /s/\nDisallow: /e/\nSitemap: ${origin(req)}/sitemap.xml\n`);
   if (url === '/sitemap.xml') return send(res, 200, TYPES['.xml'], `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin(req)}/</loc></url></urlset>`);
@@ -48,6 +65,17 @@ const server = http.createServer((req, res) => {
   if (url.includes('\0') || !file.startsWith(PUBLIC + path.sep)) return send(res, 404, TYPES['.txt'], 'غير موجود');
   serveFile(req, res, file, url.startsWith('/vendor/') ? { 'Cache-Control': 'public, max-age=31536000, immutable' } : {});
 });
+
+/** صفحة الموعد: نفس الواجهة، مع عنوان القضية وموعدها في معاينة الرابط. */
+function laterHtml(res, p) {
+  let html = fs.readFileSync(path.join(PUBLIC, 'index.html'), 'utf8');
+  try {
+    const [title, , judge] = JSON.parse(Buffer.from(p.slice(0, 2000), 'base64url').toString('utf8'));
+    html = html.replace('property="og:title" content="المحكمة العليا"', () => `property="og:title" content="${escHtml(String(title).slice(0, 80))}"`)
+      .replace(/property="og:description" content="[^"]*"/, () => `property="og:description" content="موعد في المحكمة العليا برئاسة ${escHtml(String(judge).slice(0, 24))}. افتح الرابط واحجز مقعدك."`);
+  } catch { /* الصفحة نفسها تخبره أن الرابط غير صحيح */ }
+  send(res, 200, TYPES['.html'], html);
+}
 
 /** الضغط مرة واحدة لكل ملف وخارج الخيط الرئيسي: ضغط ملف كبير مع كل طلب كان سيوقف الصوت عن كل القاعات. */
 const packed = new Map(); // الملف -> { mtime, body: وعد }
@@ -97,17 +125,18 @@ function flush(room, stateChanged) {
   if (stateChanged) for (const ws of map.values()) tell(ws, 'state', court.view(room, ws.player));
 }
 
-function attach(ws, room, player) {
+/** keep: عاد من الصفحة نفسها، فاتصالاته الصوتية المباشرة ما زالت حية ولا نطلب من أحد إعادتها. */
+function attach(ws, room, player, keep) {
   if (!sockets.has(room.code)) sockets.set(room.code, new Map());
   const map = sockets.get(room.code);
   ws.relay = new Set();
-  for (const [id, other] of map) if (id !== player.id) { other.relay.delete(player.id); tell(other, 'peer_reset', { id: player.id }); }
+  for (const [id, other] of map) if (id !== player.id && !keep) { other.relay.delete(player.id); tell(other, 'peer_reset', { id: player.id }); }
   const old = map.get(player.id);
   if (old && old !== ws) { old.room = old.player = null; tell(old, 'replaced', {}); old.close(4000); }
   map.set(player.id, ws);
   ws.room = room;
   ws.player = player;
-  tell(ws, 'joined', { code: room.code, token: player.token });
+  tell(ws, 'joined', { code: room.code, token: player.token, build: BUILD });
   room.out = room.out.filter((o) => o.type !== 'log'); // السجل كله يصله في history
   tell(ws, 'history', court.history(room, player));
   for (const [id, other] of map) if (id !== player.id) tell(other, 'log', room.log.at(-1));
@@ -158,12 +187,38 @@ function relayVoice(ws, data) {
   }
 }
 
+const parked = new Set(); // يسألون عن محاكم ما زالت في طريقها من النسخة السابقة
+function unpark() { for (const x of parked) { parked.delete(x); if (x.ws.readyState === 1) onMessage(x.ws, x.raw); } }
+const closeAll = () => wss.clients.forEach((c) => c.close(4001));
+
+function onAdmin(ws, type, d) {
+  if (type === 'admin') { ws.admin = isAdmin(d.key); return tell(ws, 'admin', { ok: ws.admin }); }
+  if (!ws.admin) return undefined;
+  if (type === 'admin_list') return tell(ws, 'admin_list', { rooms: court.adminList() });
+  if (d.op === 'restart') return move.restart(closeAll) ? undefined : tell(ws, 'fail', { text: 'إعادة التشغيل متاحة على الموقع المنشور فقط.' });
+  const targets = d.op === 'say' && !d.code ? [...court.rooms.values()] : [court.rooms.get(d.code)].filter(Boolean);
+  if (!targets.length) return tell(ws, 'fail', { text: d.op === 'say' ? 'لا توجد محاكم مفتوحة الآن.' : 'انتهت هذه الجلسة.' });
+  for (const room of targets) {
+    const r = court.adminDo(room, d.op, d);
+    if (r && r.error) tell(ws, 'fail', { text: r.error });
+    else if (room === targets[0]) tell(ws, 'admin_ok', { text: 'تم.' });
+    flush(room, !!(r && r.ok));
+  }
+  return tell(ws, 'admin_list', { rooms: court.adminList() });
+}
+
 function onMessage(ws, raw) {
+  if (move.moving) return;
   const msg = JSON.parse(raw.toString());
   if (!msg || typeof msg.type !== 'string') return;
   const d = msg.payload && typeof msg.payload === 'object' ? msg.payload : {};
   if (msg.type === 'beat') return tell(ws, 'beat', {});
   if (msg.type === 'cancel_wait') return leaveDoor(ws);
+  if (/^admin(_list|_do)?$/.test(msg.type)) return onAdmin(ws, msg.type, d);
+  if (msg.type === 'join' && d.code && move.expecting() && !court.rooms.has(String(d.code).toUpperCase())) {
+    parked.add({ ws, raw });
+    return tell(ws, 'note', { text: 'الموقع يتحدّث الآن، تدخل القاعة خلال لحظات.' });
+  }
   if (msg.type === 'create' || msg.type === 'join') {
     leaveDoor(ws);
     const r = msg.type === 'create' ? court.createRoom(d) : court.joinRoom(d);
@@ -175,7 +230,7 @@ function onMessage(ws, raw) {
       tell(ws, 'waiting', { code: r.room.code, court: r.room.court });
       return flush(r.room, true);
     }
-    return attach(ws, r.room, r.player);
+    return attach(ws, r.room, r.player, r.returned && d.keep === true);
   }
   const { room, player } = ws;
   if (!room) return;
@@ -186,7 +241,7 @@ function onMessage(ws, raw) {
   }
   // تعارف جهازين لاتصال الصوت المباشر: نمرر الرسالة كما هي داخل القاعة نفسها فقط
   if (msg.type === 'rtc') return tell(socketsOf(room).get(d.to), 'rtc', { from: player.id, data: d.data && typeof d.data === 'object' ? d.data : {} });
-  if (msg.type === 'relay') { if (d.on === true && socketsOf(room).has(d.to)) ws.relay.add(d.to); else ws.relay.delete(d.to); return; }
+  if (msg.type === 'relay') { if (d.on === true && room.players.some((p) => p.id === d.to)) ws.relay.add(d.to); else ws.relay.delete(d.to); return; }
   const r = court.act(room, player, msg.type, d);
   if (r && r.error) tell(ws, 'fail', { text: r.error });
   flush(room, !!(r && r.ok));
@@ -197,6 +252,7 @@ wss.on('connection', (ws) => {
   if (wss.clients.size > 1500) return ws.close(1013);
   ws.pongAt = ws.pingAt = Date.now();
   ws.waiting = null;
+  ws.admin = false;
   ws.room = ws.player = null;
   ws.relay = new Set();
   const rtcOk = bucket(600, 60);
@@ -234,7 +290,7 @@ function setNet(ws, net) {
 }
 
 const timers = [
-  setInterval(() => { for (const room of court.rooms.values()) { const c = court.tick(room); if (c || room.out.length) flush(room, c); } }, 1000),
+  setInterval(() => { if (!move.moving) for (const room of court.rooms.values()) { const c = court.tick(room); if (c || room.out.length) flush(room, c); } }, 1000),
   // نبض كل 8 ثوانٍ: من لا يرد 24 ثانية يُعد أوفلاين فعلًا، ولو بقي اتصاله مفتوحًا شكليًا
   setInterval(() => wss.clients.forEach((ws) => {
     const quiet = Date.now() - ws.pongAt;
@@ -243,9 +299,17 @@ const timers = [
     ws.pingAt = Date.now();
     ws.ping();
   }), 8000),
-  setInterval(court.sweep, 5 * 60_000)
+  setInterval(court.sweep, 5 * 60_000),
+  setInterval(move.save, 10_000),
+  setInterval(() => { if (parked.size && !move.expecting()) unpark(); }, 1000),
+  // بعد كل نشر يصبح الرابط العام عند النسخة الجديدة، فنسلّمها المحاكم فورًا دون انتظار أمر الإيقاف
+  setInterval(() => { if (sockets.size) move.handoff(closeAll); }, 10_000)
 ];
 server.on('close', () => timers.forEach(clearInterval));
 
-if (require.main === module) server.listen(PORT, () => console.log(`المحكمة العليا تعمل على http://localhost:${PORT}`));
+if (require.main === module) {
+  move.load();
+  server.listen(PORT, () => { console.log(`المحكمة العليا تعمل على http://localhost:${PORT}`); move.listen(); });
+  process.on('SIGTERM', () => move.stop(closeAll));
+}
 module.exports = { server, wss };
