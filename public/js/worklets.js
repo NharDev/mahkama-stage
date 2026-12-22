@@ -29,33 +29,6 @@ class Capture extends AudioWorkletProcessor {
   }
 }
 
-/** بوابة: تسكت المايك بنعومة عندما يهبط الصوت عن الحد، وتفتح بسرعة مع أول كلمة. */
-class Gate extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this.min = 0;
-    this.env = 0;
-    this.hold = 0;
-    this.g = 1;
-    this.port.onmessage = ({ data }) => { this.min = data; };
-  }
-  process([input], [output]) {
-    const x = input[0];
-    const y = output[0];
-    if (!x) return true;
-    for (let i = 0; i < x.length; i++) {
-      this.env = Math.max(Math.abs(x[i]), this.env * 0.9995);
-      // بعد الفتح تكفي نصف القوة للبقاء، كي لا تُقص أواخر الكلمات
-      if (this.env > (this.hold ? this.min * 0.5 : this.min)) this.hold = sampleRate * 0.3;
-      else if (this.hold > 0) this.hold--;
-      const want = !this.min || this.hold > 0 ? 1 : 0;
-      this.g += (want - this.g) * (want > this.g ? 0.01 : 0.0004);
-      y[i] = x[i] * this.g;
-    }
-    return true;
-  }
-}
-
 /** أعلى مستوى كل 50 مللي ثانية، لمقياس الإعدادات. */
 class Meter extends AudioWorkletProcessor {
   constructor() { super(); this.peak = 0; this.n = 0; }
@@ -66,7 +39,6 @@ class Meter extends AudioWorkletProcessor {
     return true;
   }
 }
-registerProcessor('gate', Gate);
 registerProcessor('meter', Meter);
 
 /** تشغيل كل المتكلمين معًا، ولكل واحد مخزن صغير يمتص تقطع الشبكة. */
@@ -83,11 +55,13 @@ class Playback extends AudioWorkletProcessor {
       v.q.push(data.pcm);
       v.size += data.pcm.length;
       v.idle = 0;
-      while (v.size > v.want + 6400) { // تأخر كثيرًا: نلحق بالحاضر
-        const drop = v.q.shift();
-        v.size -= drop.length - v.at;
-        v.at = 0;
+      // تأخرنا بعد تعليق في الشبكة: نحذف الصمت أولًا، والكلام لا يُرمى بل يُسرَّع قليلًا حتى نلحق
+      for (let i = 1; i < v.q.length && v.size > v.want + 1600; i++) {
+        if (v.q[i].some((s) => Math.abs(s) > 0.006)) continue;
+        v.size -= v.q[i].length;
+        v.q.splice(i--, 1);
       }
+      while (v.size > 48000) v.size -= v.q.splice(1, 1)[0].length;
     };
   }
   process(_, outputs) {
@@ -97,11 +71,15 @@ class Playback extends AudioWorkletProcessor {
         if (v.size >= v.want || (v.size && v.idle > 55)) v.on = true;
         else { if (++v.idle > 2000) this.voices.delete(id); continue; }
       }
+      const step = v.size > v.want + 1600 ? 1.09 : 1;
       for (let n = 0; n < out.length; n++) {
         if (!v.q.length) { v.on = false; v.idle = 0; v.dry = true; break; }
-        out[n] += v.q[0][v.at++];
-        v.size--;
-        if (v.at >= v.q[0].length) { v.q.shift(); v.at = 0; }
+        const c = v.q[0];
+        const i = Math.floor(v.at);
+        const b = i + 1 < c.length ? c[i + 1] : v.q[1] ? v.q[1][0] : c[i];
+        out[n] += c[i] + (b - c[i]) * (v.at - i);
+        v.at += step;
+        if (v.at >= c.length) { v.at -= c.length; v.size -= c.length; v.q.shift(); }
       }
     }
     return true;

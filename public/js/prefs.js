@@ -3,7 +3,7 @@ const Prefs = (() => {
   const read = (k) => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
   const write = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* التخزين مقفل */ } };
   const DEFAULTS = {
-    sound: { mic: '', out: '', noise: 'pro', echo: true, agc: true, clear: true, gate: 25, gain: 100, volume: 100, fx: 100, direct: true },
+    sound: { mic: '', out: '', noise: 'pro', echo: true, agc: true, gain: 100, volume: 100, fx: 100, direct: true },
     ui: { theme: 'graphite', accent: '#23a55a', zoom: innerWidth >= 1900 ? 110 : 100, size: 'normal', side: 'left', width: 330, bar: 'thin', barcolor: 'grey', smooth: true, splash: true, motion: true }
   };
   const fill = (kind) => {

@@ -135,6 +135,8 @@ const on = {
     const first = !S;
     S = s;
     skew = s.now - Date.now();
+    // عاد إلى الجمهور: يُغلق مايكه
+    if (Voice.on && s.me.role === 'audience') { wantMic = false; Voice.stop(); say('mic', { on: false }); }
     if (first) { $('#home').hidden = true; $('#home').innerHTML = ''; $('#room').hidden = false; if (chief()) tab = 'people'; }
     Voice.sync(s);
     render();
@@ -190,6 +192,7 @@ function bars(v) {
 
 // ------------------------------------------------------------------ الصفحة الأولى
 
+let homeTab = 'create';
 function lookPicker() {
   return `<fieldset class="look"><legend>صورتك</legend>${Array.from({ length: Art.COUNT }, (_, i) => `<button type="button" data-act="look" data-n="${i}" aria-label="صورة ${i + 1}" aria-pressed="${i === myLook}">${Art.pfp(i)}</button>`).join('')}</fieldset>`;
 }
@@ -206,11 +209,14 @@ function home(code = (/^\/s\/([A-Za-z0-9]+)/.exec(location.pathname) || [])[1]) 
   const name = esc(store.get('name') || '');
   const me = `<label>اسمك في القاعة<input name="name" required maxlength="24" autocomplete="nickname" value="${name}"></label>${lookPicker()}`;
   const back = seat && (!code || seat.code === code) ? `<button type="button" class="ghost wide" data-act="resume">ارجع إلى مقعدك في الجلسة ${esc(seat.code)}</button>` : '';
-  el.innerHTML = `<div class="intro"><h1>المحكمة العليا</h1><p>${code ? 'وصلك استدعاء. اكتب اسمك وادخل القاعة.' : 'قاضٍ واحد يدير الجلسة، والباقون محامون وموكّلون وشهود ومحلّفون. كلام بالصوت، واعتراضات، وتصويت، وحكم.'}</p></div>
-  <div class="desk">${code
-    ? `<form data-form="join"><h2>الدخول إلى الجلسة ${esc(code.toUpperCase())}</h2><input type="hidden" name="code" value="${esc(code)}"><input type="hidden" name="key" value="${esc(key)}">${me}<button class="solid wide">ادخل القاعة</button>${back}<button type="button" class="link" data-act="fresh">أريد فتح محكمة جديدة</button></form>`
-    : `<form data-form="create"><h2>افتح محكمة، وأنت القاضي</h2>${me}<label>عنوان القضية<input name="title" maxlength="80" placeholder="قضية سرقة الشاحن"></label><label>التهمة<input name="charge" maxlength="160" placeholder="أخذ الشاحن ولم يُعِده منذ شهر"></label><button class="solid wide">افتح الجلسة</button></form>
-      <form data-form="code"><h2>عندك رمز؟</h2><label>رمز الجلسة<input name="code" required maxlength="5" minlength="5" autocapitalize="characters" autocomplete="off" dir="ltr" class="code"></label><button class="ghost wide">ادخل بالرمز</button>${back}</form>`}</div><div class="foot">${btn('dlg', 'gear', 'إعدادات المايك والواجهة', 'link', 'data-kind="sound"')}</div>`;
+  const form = code ? 'join' : homeTab;
+  el.innerHTML = `<div class="intro"><h1>المحكمة العليا</h1><p>${code ? `وصلك استدعاء إلى الجلسة ${esc(code.toUpperCase())}. اكتب اسمك وادخل.` : 'محكمة بالصوت مع أصحابك: قاضٍ ومحامون وشهود وحكم.'}</p></div>
+  <div class="desk">${code ? '' : `<div class="switch">${[['create', 'افتح محكمة'], ['code', 'عندي رمز']].map(([k, l]) => `<button type="button" data-act="hometab" data-t="${k}" aria-pressed="${k === homeTab}">${l}</button>`).join('')}</div>`}
+  ${form === 'join' ? `<form data-form="join"><input type="hidden" name="code" value="${esc(code)}"><input type="hidden" name="key" value="${esc(key)}">${me}<button class="solid wide">ادخل القاعة</button></form>`
+    : form === 'code' ? '<form data-form="code"><input name="code" required maxlength="5" minlength="5" autocapitalize="characters" autocomplete="off" dir="ltr" class="code" aria-label="رمز الجلسة" placeholder="ABCDE"><button class="solid wide">التالي</button></form>'
+      : `<form data-form="create">${me}<label>عنوان القضية<input name="title" maxlength="80" placeholder="قضية سرقة الشاحن"></label><label>التهمة (اختياري)<input name="charge" maxlength="160" placeholder="أخذ الشاحن ولم يُعِده"></label><button class="solid wide">افتح الجلسة وأنت القاضي</button></form>`}
+  ${back}${code ? '<button type="button" class="link" data-act="fresh">أريد فتح محكمة جديدة</button>' : ''}</div>
+  <div class="foot">${btn('dlg', 'gear', 'الإعدادات', 'link', 'data-kind="sound"')}</div>`;
 }
 
 // ------------------------------------------------------------------ القاعة
@@ -239,9 +245,10 @@ function render() {
 
 function top_() {
   const c = chief();
-  paint($('#top'), `<div class="brand"><div><h1>${esc(S.court)}</h1><p>${esc(S.title)} <span>رقم ${esc(S.caseNo)}</span></p></div></div>
+  const ic = (act, i, l, d) => btn(act, i, l, 'ic', `title="${l}" ${d}`);
+  paint($('#top'), `<div class="brand"><div><h1>${esc(S.title)}</h1><p>${esc(S.court)}، رقم ${esc(S.caseNo)}</p></div>${c ? ic('dlg', 'edit', 'القضية', 'data-kind="case"') : ''}</div>
   <div class="tools"><b class="phase">${S.phase !== 'prep' && S.phase !== 'closed' ? '<i></i>' : ''}${PHASES[S.phase]}</b>
-  ${c ? btn('dlg', 'edit', 'القضية', 'ghost', 'data-kind="case"') : ''}${btn('dlg', 'summon', c ? 'استدعاء' : 'دعوة', c ? 'solid' : 'ghost', 'data-kind="invite"')}${btn('dlg', 'gear', 'الإعدادات', 'ghost', 'data-kind="sound"')}${btn('dlg', 'leave', 'خروج', 'ghost', 'data-kind="leave"')}</div>`);
+  ${btn('dlg', 'summon', c ? 'استدعاء' : 'دعوة', 'solid', 'data-kind="invite"')}${ic('dlg', 'gear', 'الإعدادات', 'data-kind="sound"')}${ic('dlg', 'leave', 'خروج', 'data-kind="leave"')}</div>`);
 }
 
 function nowLine() {
@@ -256,13 +263,13 @@ function nowLine() {
     else if (S.objection.by === S.me.id) extra = btn('withdraw', null, 'اسحب اعتراضي', 'ghost');
     else text += ' <span>القرار لرئيس المحكمة.</span>';
   } else if (S.silence) { cls = 'alert'; text = '<b>صمت في القاعة</b> <span>الكلام للرئيس وحده.</span>'; }
-  else if (S.phase === 'prep') text = '<b>لم تبدأ الجلسة بعد.</b> <span>خذوا مقاعدكم، والمايكات مفتوحة للجميع.</span>';
-  else if (S.phase === 'recess') text = '<b>استراحة.</b> <span>المايكات مفتوحة للجميع.</span>';
+  else if (S.phase === 'prep') text = '<b>لم تبدأ الجلسة بعد.</b> <span>المايكات مفتوحة لأطراف القضية.</span>';
+  else if (S.phase === 'recess') text = '<b>استراحة.</b> <span>المايكات مفتوحة لأطراف القضية.</span>';
   else if (S.phase === 'closed') text = '<b>رُفعت الجلسة.</b> <span>شكرًا لحضوركم.</span>';
   else if (S.phase === 'deliberation') text = S.me.hear ? '<b>مداولة سرية.</b> <span>لا يسمعكم إلا القضاة والمحلّفون.</span>' : '<b>هيئة المحكمة تتداول سرًا.</b> <span>انتظروا العودة إلى القاعة.</span>';
-  else if (S.openFloor) text = '<b>الكلام مفتوح للجميع.</b>';
+  else if (S.openFloor) text = '<b>الكلام مفتوح لأطراف القضية.</b>';
   else if (holders.length) text = `الكلمة الآن لـ ${holders.map((p) => `<b>${esc(p.name)}</b>${p.floor.endsAt ? ` <time data-end="${p.floor.endsAt}"></time>` : ''}`).join(' و')}`;
-  else text = `الكلمة الآن لـ <b>رئيس المحكمة</b>${chief() ? ' <span>اضغط على أي شخص لإعطائه الكلمة.</span>' : ' <span>ارفع يدك لتطلب الكلام.</span>'}`;
+  else text = `الكلمة الآن لـ <b>رئيس المحكمة</b>${chief() ? ' <span>اضغط على أي شخص لإعطائه الكلمة.</span>' : S.me.role === 'audience' ? ' <span>أنت مستمع. ارفع يدك ليستدعيك القاضي.</span>' : ' <span>ارفع يدك لتطلب الكلام.</span>'}`;
   const v = S.vote;
   const vote = v ? `<div class="ballot"><p>تصويت: <b>${esc(v.question)}</b> <span>${RULES[v.rule]}، ${v.secret ? 'سري' : 'علني'}، صوّت ${v.cast} من ${v.total}</span> <time data-end="${v.endsAt}" data-free="1"></time></p><div>${S.me.canVote ? v.options.map((o, i) => `<button type="button" data-act="ballot" data-k="b${i}" data-i="${i}" class="${S.me.ballot === i ? 'solid' : 'ghost'}" aria-pressed="${S.me.ballot === i}">${esc(o)}</button>`).join('') : '<span>لست من المصوّتين.</span>'}${chief() ? btn('vote_close', null, 'أنهِ التصويت', 'link') : ''}</div></div>` : '';
   const sound = Voice.locked() ? btn('unlock', null, 'شغّل صوت القاعة', 'solid') : '';
@@ -276,7 +283,7 @@ function queue() {
     const p = byId(r.by);
     if (!p) return '';
     const what = r.kind === 'role' ? `يطلب أن يكون: ${ROLES[r.role].label}` : HANDS[r.kind];
-    const yes = r.kind === 'role' ? btn('req', null, 'وافق', 'yes', `data-id="${r.id}"`) : [[60, 'دقيقة'], [180, '3 دقائق'], [0, 'بلا وقت']].map(([s, l]) => btn('req', null, l, 'yes', `data-id="${r.id}" data-s="${s}"`)).join('');
+    const yes = r.kind === 'role' ? btn('req', null, 'وافق', 'yes', `data-id="${r.id}"`) : p.role === 'audience' ? btn('req', null, 'استدعِه', 'yes', `data-id="${r.id}"`) : [[60, 'دقيقة'], [180, '3 دقائق'], [0, 'بلا وقت']].map(([s, l]) => btn('req', null, l, 'yes', `data-id="${r.id}" data-s="${s}"`)).join('');
     return `<li><div class="face">${Art.pfp(p.look)}</div><p><b>${esc(p.name)}</b> ${what}${r.note ? `<span>${esc(r.note)}</span>` : ''}</p><div>${yes}${btn('req_no', null, 'لاحقًا', 'ghost', `data-id="${r.id}"`)}</div></li>`;
   });
   const ev = S.evidence.filter((e) => e.status === 'pending').map((e) => `<li><div class="face">${e.image ? `<img src="/e/${S.code}/${e.id}" alt="">` : icon('file')}</div><p><b>${esc(e.name)}</b> يقدّم دليلًا<span>${esc(e.title)}</span></p><div>${btn('see', null, 'عاين', 'ghost', `data-id="${e.id}"`)}${btn('ev_rule', null, 'اقبله', 'yes', `data-id="${e.id}" data-v="1"`)}${btn('ev_rule', null, 'ارفضه', 'no', `data-id="${e.id}"`)}</div></li>`);
@@ -286,31 +293,21 @@ function queue() {
 function seat(p) {
   const badge = p.silenced ? `<i class="bad" title="مكتوم">${icon('quiet')}</i>` : p.hand ? `<i class="up" title="${HANDS[p.hand]}">${icon('hand')}</i>` : p.mic ? `<i title="المايك مفتوح">${icon('mic')}</i>` : '';
   const v = S.verdicts.findLast((x) => x.playerId === p.id);
+  const state = !p.on ? 'غير متصل' : p.afk ? 'AFK' : p.summoned ? 'وصله استدعاء' : '';
   return `<button type="button" class="seat ${p.role}${p.on && !p.afk ? '' : ' away'}${p.speak && !p.silenced ? ' can' : ''}" data-act="person" data-id="${p.id}" data-k="p${p.id}" data-num="${p.num}">
     <span class="halo">${Art.pfp(p.look)}${badge}${v ? `<em class="stamp ${v.decision}">${v.label}</em>` : ''}</span>
-    <span class="plate"><b>${esc(p.name)}${p.id === S.me.id ? ' (أنت)' : ''}</b><small>${ROLES[p.role].label}${p.sworn ? '، أقسم' : ''}${p.summoned ? '، وصله استدعاء' : ''}${p.on ? (p.afk ? '، AFK' : '') : '، غير متصل'}</small></span></button>`;
+    <span class="plate"><b>${esc(p.name)}${p.id === S.me.id ? ' (أنت)' : ''}</b><small>${S.stand === p.id ? 'شاهد على المنصة' : ROLES[p.role].label}${p.sworn ? '، أقسم' : ''}</small>${state ? `<small class="st">${state}</small>` : ''}</span></button>`;
 }
-function group(title, people, role) {
-  const add = role && chief() && people.length < ROLES[role].max;
-  if (!people.length && !add) return '';
-  return `<section class="group"><h3>${title}</h3><div class="seats">${people.map(seat).join('')}${add ? `<button type="button" class="seat add" data-act="dlg" data-kind="invite" data-role="${role}" data-k="v${role}"><span class="halo">${icon('plus')}</span><span class="plate"><b>استدعِ</b><small>${ROLES[role].label}</small></span></button>` : ''}</div></section>`;
-}
+/** منصة واحدة بترتيب الأدوار، والجمهور تحتها. الأدوار الفارغة كلها خلف زر استدعاء واحد. */
 function scene() {
-  const of = (...r) => S.players.filter((p) => r.includes(p.role)).sort((a, b) => r.indexOf(a.role) - r.indexOf(b.role));
-  const stand = S.stand && byId(S.stand);
+  const order = ['judge', 'associate', 'prosecutor', 'plaintiff', 'witness', 'defendant', 'defense', 'juror', 'clerk', 'bailiff'];
+  const stage = S.players.filter((p) => p.role !== 'audience').sort((a, b) => order.indexOf(a.role) - order.indexOf(b.role));
+  const aud = S.players.filter((p) => p.role === 'audience');
   const ex = S.evidence.find((e) => e.id === S.shown);
-  const missing = (a, b) => (of(a).length ? b : a);
-  const aud = of('audience');
   const exhibit = ex ? `<figure class="exhibit">${ex.image ? `<img src="/e/${S.code}/${ex.id}" alt="${esc(ex.title)}" data-act="see" data-id="${ex.id}">` : ''}<figcaption><b>الدليل رقم ${ex.no}: ${esc(ex.title)}</b><small>قدّمه ${esc(ex.name)}</small>${ex.desc ? `<p>${esc(ex.desc)}</p>` : ''}${chief() || S.me.role === 'clerk' ? btn('hide_ev', null, 'أخفِ الدليل', 'ghost') : ''}</figcaption></figure>` : '';
-  paint($('#scene'), `${exhibit}<div class="stage">
-    ${group('القضاة', of('judge', 'associate'), 'associate')}
-    ${stand ? group('الشاهد أمام المحكمة', [stand]) : ''}
-    ${group('الادعاء', of('prosecutor', 'plaintiff'), missing('prosecutor', 'plaintiff'))}
-    ${group('الدفاع', of('defense', 'defendant'), missing('defense', 'defendant'))}
-    ${group('الشهود', of('witness').filter((p) => p !== stand), 'witness')}
-    ${group('المحلّفون', of('juror'), 'juror')}
-    ${group('موظفو المحكمة', of('clerk', 'bailiff'), missing('clerk', 'bailiff'))}
-  </div><section class="group crowd"><h3>الجمهور (${aud.length})</h3><div class="seats">${aud.length ? aud.map(seat).join('') : '<p>من يدخل برمز الجلسة يظهر هنا.</p>'}</div></section>`);
+  const add = chief() ? `<button type="button" class="seat add" data-act="dlg" data-kind="invite" data-k="add"><span class="halo">${icon('plus')}</span><span class="plate"><b>استدعِ</b></span></button>` : '';
+  const alone = S.players.length === 1 ? `<div class="empty"><p>القاعة فارغة. أرسل الرابط أو الرمز لأصحابك.</p><b dir="ltr">${S.code}</b>${btn('copy', 'copy', 'انسخ الرابط', 'ghost')}</div>` : '';
+  paint($('#scene'), `${exhibit}<section class="seats">${stage.map(seat).join('')}${add}</section>${alone}${aud.length ? `<section class="crowd"><h3>الجمهور، ${aud.length}</h3><div class="seats">${aud.map(seat).join('')}</div></section>` : ''}`);
 }
 
 function tabs() {
@@ -329,7 +326,7 @@ function panel() {
   const stick = el.scrollHeight - el.scrollTop - el.clientHeight < 60 || el.dataset.tab !== tab;
   let html = '';
   // لا نعيد الرسم والقاضي يختار رتبة، كي لا تُغلق القائمة في وجهه
-  if (tab === 'people' && el.dataset.tab === tab && el.contains(document.activeElement) && document.activeElement.tagName === 'SELECT') return;
+  if (tab === 'people' && el.dataset.tab === tab && el.contains(document.activeElement) && document.activeElement.closest('select')) return;
   if (tab === 'chat') {
     html = chats.length ? chats.map((m) => `<article class="msg ch-${m.ch}"><b class="r-${m.role}">${esc(m.name)}</b><small>${ROLES[m.role].label}${m.ch !== 'public' ? `، ${CH[m.ch]}` : ''}، ${clock(m.at)}</small><p>${esc(m.text)}</p></article>`).join('') : '<p class="none">لا رسائل بعد. المحامي وموكّله لهما قناة خاصة لا يراها الطرف الآخر.</p>';
   } else if (tab === 'log') {
@@ -338,9 +335,9 @@ function panel() {
     const can = chief() || S.me.role === 'clerk';
     html = S.evidence.length ? S.evidence.map((e) => `<article class="ev">${e.image ? `<img src="/e/${S.code}/${e.id}" alt="" data-act="see" data-id="${e.id}">` : ''}<div><b>${e.no ? `رقم ${e.no}: ` : ''}${esc(e.title)}</b><small>${esc(e.name)}، ${ROLES[e.role].label}${{ pending: '، ينتظر القرار', rejected: '، مرفوض', accepted: '' }[e.status]}</small>${e.desc ? `<p>${esc(e.desc)}</p>` : ''}${can && e.status === 'accepted' ? (S.shown === e.id ? btn('hide_ev', null, 'أخفِه', 'ghost') : btn('show_ev', null, 'اعرضه في القاعة', 'ghost', `data-id="${e.id}"`)) : ''}</div></article>`).join('') : '<p class="none">لا أدلة مقبولة بعد.</p>';
   } else {
-    html = (chief() ? `<div class="two">${btn('roll', 'people', S.rolling ? 'التفقّد جارٍ' : 'تفقّد الحضور', 'ghost', S.rolling ? 'disabled' : '')}${btn('dlg', 'shield', 'الحارس', 'ghost', 'data-kind="guard"')}</div>` : '') + Object.keys(ROLES).map((r) => {
+    html = (chief() ? `<div class="two">${btn('roll', 'people', S.rolling ? 'التفقّد جارٍ' : 'تفقّد الكل', 'ghost', S.rolling ? 'disabled' : '')}${btn('dlg', 'shield', 'الحارس', 'ghost', 'data-kind="guard"')}</div>` : '') + Object.keys(ROLES).map((r) => {
       const l = S.players.filter((p) => p.role === r);
-      return l.length ? `<h4>${ROLES[r].label}</h4>${l.map((p) => `<div class="pair"><button type="button" class="row${p.on && !p.afk ? '' : ' away'}" data-act="person" data-id="${p.id}" data-k="r${p.id}" data-num="${p.num}"><span class="face">${Art.pfp(p.look)}</span><span class="nm"><b>${esc(p.name)}</b><small>${[p.on ? (p.afk ? 'AFK' : '') : 'غير متصل', p.twin ? 'جهاز مشترك' : '', p.warnings ? `إنذارات: ${p.warnings}` : ''].filter(Boolean).join('، ')}</small></span>${p.silenced ? icon('quiet') : p.hand ? icon('hand') : p.mic ? icon('mic') : ''}${p.on ? `<i class="net n${p.net}" role="img" aria-label="${NET[p.net]}" title="${NET[p.net]}"></i>` : ''}</button>${chief() && r !== 'judge' ? `<select data-change="setrole" data-id="${p.id}" aria-label="رتبة ${esc(p.name)}">${options(roleNames(), r)}</select>` : ''}</div>`).join('')}` : '';
+      return l.length ? `${chief() && r !== 'judge' ? '' : `<h4>${ROLES[r].label}</h4>`}${l.map((p) => `<div class="pair"><button type="button" class="row${p.on && !p.afk ? '' : ' away'}" data-act="person" data-id="${p.id}" data-k="r${p.id}" data-num="${p.num}"><span class="face">${Art.pfp(p.look)}</span><span class="nm"><b>${esc(p.name)}</b><small>${[p.on ? (p.afk ? 'AFK' : '') : 'غير متصل', p.twin ? 'جهاز مشترك' : '', p.warnings ? `إنذارات: ${p.warnings}` : ''].filter(Boolean).join('، ')}</small></span>${p.silenced ? icon('quiet') : p.hand ? icon('hand') : p.mic ? icon('mic') : ''}${p.on ? `<i class="net n${p.net}" role="img" aria-label="${NET[p.net]}" title="${NET[p.net]}"></i>` : ''}</button>${chief() && r !== 'judge' ? `<select data-change="setrole" data-id="${p.id}" aria-label="رتبة ${esc(p.name)}">${options(roleNames(), r)}</select>` : ''}</div>`).join('')}` : '';
     }).join('');
   }
   paint(el, html);
@@ -354,21 +351,21 @@ function bar() {
   const next = ORDER[ORDER.indexOf(S.phase) + 1];
   const paused = S.phase === 'recess';
   const nx = paused ? S.beforeRecess : next;
-  const orders = c ? `<div class="orders">
-    ${nx ? btn('phase', 'next', S.phase === 'prep' ? 'ابدأ الجلسة' : paused ? 'استأنف الجلسة' : nx === 'closed' ? 'ارفع الجلسة' : `التالي: ${PHASES[nx]}`, 'solid', `data-p="${nx}"`) : ''}
+  const orders = c ? `<div class="dock">
     ${btn('gavel', 'gavel', 'المطرقة')}${btn('silence', 'quiet', S.silence ? 'ألغِ الصمت' : 'صمت', S.silence ? 'active' : '')}
-    ${btn('dlg', 'vote', 'تصويت', '', 'data-kind="vote"')}${btn('dlg', 'seal', 'الحكم', '', 'data-kind="verdict"')}${btn('dlg', 'people', 'إدارة الجلسة', '', 'data-kind="manage"')}</div>` : '';
-  const mic = Voice.on
+    ${btn('dlg', 'vote', 'تصويت', '', 'data-kind="vote"')}${btn('dlg', 'seal', 'الحكم', '', 'data-kind="verdict"')}${btn('dlg', 'people', 'إدارة', '', 'data-kind="manage"')}
+    ${nx ? btn('phase', 'next', S.phase === 'prep' ? 'ابدأ الجلسة' : paused ? 'استأنف' : nx === 'closed' ? 'ارفع الجلسة' : PHASES[nx], 'solid', `data-p="${nx}" title="المرحلة التالية"`) : ''}</div>` : '';
+  const mic = S.me.role === 'audience' ? '' : Voice.on
     ? btn('mic', 'mic', S.me.speak ? 'المايك مفتوح' : 'بانتظار الكلمة', S.me.speak ? 'live' : 'wait')
     : btn('mic', 'micoff', 'افتح المايك', S.me.speak ? 'solid' : '');
   const parts = ['judge', 'associate', 'prosecutor', 'plaintiff', 'defense', 'defendant', 'witness', 'clerk'];
   const side = ['prosecutor', 'plaintiff', 'defense', 'defendant'].includes(S.me.role);
-  paint($('#bar'), `${orders}<div class="mine">${mic}
+  paint($('#bar'), `<div class="dock">${mic}
     ${c ? '' : btn('hand', 'hand', me.hand ? 'أنزل يدك' : 'ارفع يدك', me.hand ? 'active' : '')}
     ${side ? btn('dlg', 'object', 'اعتراض', 'objectbtn', `data-kind="object" ${S.me.object ? '' : 'disabled'}`) : ''}
-    ${parts.includes(S.me.role) ? btn('dlg', 'file', 'قدّم دليلًا', '', 'data-kind="evidence"') : ''}
+    ${parts.includes(S.me.role) ? btn('dlg', 'file', 'دليل', '', 'data-kind="evidence"') : ''}
     ${S.verdicts.length ? btn('dlg', 'doc', 'وثيقة الحكم', '', 'data-kind="doc"') : ''}
-    ${btn('side', 'chat', unread ? `المحادثة (${unread})` : 'المحادثة', 'sider')}</div>`);
+    ${btn('side', 'chat', unread ? `المحادثة (${unread})` : 'المحادثة', 'sider')}</div>${orders}`);
 }
 
 /** ما يتغير بين رسائل الخادم: العدّادات وهالة المتكلم. */
@@ -389,6 +386,14 @@ setInterval(live, 150);
 
 // ------------------------------------------------------------------ النوافذ
 
+/** اختيار من خيارات قليلة ظاهرة كلها، بدل قائمة منسدلة. */
+const seg = (label, name, o, sel, attr = '') => `<fieldset class="seg"><legend>${label}</legend><div>${Object.entries(o).map(([k, l]) => `<label class="o-${k}"><input type="radio" name="${name}" value="${k}"${k === sel ? ' checked' : ''} ${attr}><span>${l}</span></label>`).join('')}</div></fieldset>`;
+const slider = (label, v, min, max, step, unit, attr) => `<label class="range"><span>${label}<output>${v}${unit}</output></span><input type="range" min="${min}" max="${max}" step="${step}" value="${v}" style="--p:${((v - min) / (max - min)) * 100}%" data-unit="${unit}" ${attr}></label>`;
+document.addEventListener('input', ({ target: e }) => {
+  if (e.type !== 'range') return;
+  e.style.setProperty('--p', `${((e.value - e.min) / (e.max - e.min)) * 100}%`);
+  $('output', e.parentElement).textContent = e.value + e.dataset.unit;
+});
 const field = (label, html) => `<label>${label}${html}</label>`;
 const options = (o, sel) => Object.entries(o).map(([k, l]) => `<option value="${k}"${k === sel ? ' selected' : ''}>${esc(l)}</option>`).join('');
 const roleNames = (skip = []) => Object.fromEntries(Object.entries(ROLES).filter(([k]) => k !== 'judge' && !skip.includes(k)).map(([k, r]) => [k, r.label]));
@@ -408,7 +413,7 @@ const dialogs = {
     const rows = Object.entries(roleNames(['audience'])).sort(([a], [b]) => (b === role) - (a === role));
     return `<h2>استدعاء إلى المحكمة</h2><p class="codeline">رمز الجلسة <b dir="ltr">${S.code}</b> ${btn('copy', 'copy', 'انسخ رابط الجمهور', 'ghost')}</p>
     <h3>أرسل رابطًا يُجلس صاحبه في دوره مباشرة</h3><div class="links">${rows.map(([r, l]) => `<div class="linkrow${r === role ? ' hit' : ''}"><b>${l}</b><small>${S.players.filter((p) => p.role === r).length} من ${ROLES[r].max}</small>${btn('copy', 'copy', 'انسخ', 'ghost', `data-role="${r}"`)}</div>`).join('')}</div>
-    ${present.length ? `<h3>أو استدعِ شخصًا موجودًا في القاعة</h3><form data-form="summon">${field('الشخص', `<select name="id">${present.map((p) => `<option value="${p.id}">${esc(p.name)} (${ROLES[p.role].label})</option>`).join('')}</select>`)}${field('الدور', `<select name="role">${options(roleNames(), role || 'witness')}</select>`)}${field('نص الاستدعاء', '<input name="note" maxlength="160" placeholder="اختياري">')}<button class="solid wide">أرسل الاستدعاء</button></form>` : ''}`;
+    ${present.length ? `<h3>أو استدعِ شخصًا موجودًا في القاعة</h3><form data-form="summon">${field('الشخص', `<select name="id">${present.map((p) => `<option value="${p.id}">${esc(p.name)} (${ROLES[p.role].label})</option>`).join('')}</select>`)}${field('الدور', `<select name="role">${options(roleNames(['audience']), role || 'witness')}</select>`)}${field('نص الاستدعاء', '<input name="note" maxlength="160" placeholder="اختياري">')}<button class="solid wide">أرسل الاستدعاء</button></form>` : ''}`;
   },
   summoned: () => `<div class="paper"><h2>أمر استدعاء</h2><p>تستدعيك ${esc(S.court)} للمثول في القضية رقم ${esc(S.caseNo)} «${esc(S.title)}» بصفة</p><strong>${ROLES[S.me.summon.role].label}</strong>${S.me.summon.note ? `<p>${esc(S.me.summon.note)}</p>` : ''}</div><div class="acts">${btn('answer', null, 'حاضر، أقبل', 'solid', 'data-v="1"')}${btn('answer', null, 'أعتذر', 'ghost')}</div>`,
   oath: () => `<div class="paper"><h2>اليمين</h2><p>أقسم أن أقول الحق، كل الحق، ولا شيء غير الحق.</p></div><div class="acts">${btn('oath', null, 'أقسم', 'solid')}</div>`,
@@ -429,11 +434,11 @@ const dialogs = {
     const last = S.votes.findLast((v) => v.kind === 'verdict');
     return `<h2>النطق بالحكم</h2>${last ? `<p>آخر تصويت: ${esc(last.line)}</p>` : ''}<form data-form="verdict">
     ${d.length ? field('المحكوم', `<select name="id">${d.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select>`) : field('اسم المحكوم', '<input name="name" required maxlength="40">')}
-    <fieldset class="seg"><legend>منطوق الحكم</legend>${Object.entries(DECISIONS).map(([k, l]) => `<label class="${k}"><input type="radio" name="decision" value="${k}" required data-change="decision"><span>${l}</span></label>`).join('')}</fieldset>
+    ${seg('منطوق الحكم', 'decision', DECISIONS, '', 'required data-change="decision"')}
     <div id="sentence" hidden>${field('العقوبة', '<input name="sentence" maxlength="300">')}</div>${field('أسباب الحكم', '<textarea name="reasons" maxlength="600" rows="3"></textarea>')}<button class="solid wide">اضرب المطرقة وانطق بالحكم</button></form>`;
   },
   manage: () => `<h2>إدارة الجلسة</h2><h3>انتقل إلى مرحلة</h3><div class="grid">${['opening', 'prosecution', 'witnesses', 'defense', 'lastword', 'deliberation', 'verdict', 'recess', 'closed'].map((k) => btn('phase', null, PHASES[k], S.phase === k ? 'solid' : 'ghost', `data-p="${k}"`)).join('')}</div>
-    <h3>القاعة</h3><div class="grid">${btn('open_floor', null, S.openFloor ? 'أعد الكلام بإذن' : 'افتح الكلام للجميع', S.openFloor ? 'active' : 'ghost')}${btn('lock', 'lock', S.locked ? 'افتح الأبواب' : 'أغلق الأبواب', S.locked ? 'active' : 'ghost')}${btn('clear_hands', null, 'أنزل كل الأيدي', 'ghost')}${btn('new_keys', null, 'أبطل روابط الأدوار القديمة', 'ghost')}</div>`,
+    <h3>القاعة</h3><div class="grid">${btn('open_floor', null, S.openFloor ? 'أعد الكلام بإذن' : 'افتح الكلام للأطراف', S.openFloor ? 'active' : 'ghost')}${btn('lock', 'lock', S.locked ? 'افتح الأبواب' : 'أغلق الأبواب', S.locked ? 'active' : 'ghost')}${btn('clear_hands', null, 'أنزل كل الأيدي', 'ghost')}${btn('new_keys', null, 'أبطل روابط الأدوار القديمة', 'ghost')}</div>`,
   person({ id }) {
     const p = byId(id);
     if (!p) return '<p>غادر القاعة.</p>';
@@ -441,8 +446,11 @@ const dialogs = {
     const d = `data-id="${p.id}"`;
     if (p.id === S.me.id) return `${head}${lookPicker()}<div class="acts">${btn('savelook', null, 'احفظ الشكل', 'solid')}</div>`;
     if (S.me.role === 'bailiff' && !['judge', 'associate', 'bailiff'].includes(p.role)) return `${head}<div class="grid">${btn('silence_one', null, p.silenced ? 'ألغِ الكتم' : 'اكتمه', 'ghost', `${d} data-v="${p.silenced ? '' : 1}"`)}</div>`;
-    const vol = `<label class="range"><span>صوته عندك أنت<output>${Voice.volume(p.id)}%</output></span><input type="range" min="0" max="100" step="5" value="${Voice.volume(p.id)}" data-volume="${p.id}"></label>`;
+    const route = Voice.route(p.id);
+    const vol = slider('صوته عندك أنت', Voice.volume(p.id), 0, 100, 5, '%', `data-volume="${p.id}"`) + (route ? `<p class="hint">${route}</p>` : '');
     if (!chief()) return head + vol;
+    if (p.role === 'audience') return `${head}${vol}<h3>استدعاء</h3><p class="hint">الجمهور يستمع فقط. يتكلم بعد أن يقبل استدعاءك.</p><form data-form="role"><input type="hidden" name="id" value="${p.id}"><select name="role" aria-label="الدور">${options(roleNames(['audience']), 'witness')}</select><div class="acts"><button name="how" value="summon" class="solid">أرسل استدعاء</button><button name="how" value="set" class="ghost">عيّنه الآن</button></div></form>
+    <h3>النظام</h3><div class="grid">${btn('warn', null, p.warnings === 2 ? 'إنذار ثالث وإخراج' : 'وجّه إنذارًا', 'ghost', d)}${btn('kick', null, 'أخرجه من القاعة', 'no', d)}${btn('hand_over', null, 'سلّمه الرئاسة', 'ghost', d)}</div>`;
     return `${head}${vol}<h3>الكلمة</h3><div class="grid">${p.floor ? btn('floor_off', null, 'اسحب الكلمة', 'no', d) : ''}${[[60, 'دقيقة'], [180, '3 دقائق'], [0, 'بلا وقت']].map(([s, l]) => btn('floor', null, l, 'yes', `${d} data-s="${s}"`)).join('')}${btn('floor', null, 'له وحده', 'ghost', `${d} data-s="0" data-solo="1"`)}</div>
     ${p.role === 'witness' ? `<h3>الشهادة</h3><div class="grid">${S.stand === p.id ? btn('stand', null, 'انتهت شهادته', 'ghost') : btn('stand', null, 'نادِه إلى المنصة', 'solid', d)}</div>` : ''}
     <h3>الدور</h3><form data-form="role"><input type="hidden" name="id" value="${p.id}"><select name="role" aria-label="الدور">${options(roleNames(), p.role)}</select><div class="acts"><button name="how" value="set" class="solid">عيّنه الآن</button><button name="how" value="summon" class="ghost">أرسل استدعاء</button></div></form>
@@ -558,6 +566,7 @@ const acts = {
   },
   savelook: send('look', () => ({ look: myLook })),
   resume() { const s = store.get('seat'); if (s) { session = s; enter('join', s); } },
+  hometab(d) { homeTab = d.t; home(); },
   fresh() { history.replaceState(null, '', '/'); home(); }
 };
 document.addEventListener('click', (e) => {

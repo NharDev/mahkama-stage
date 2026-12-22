@@ -7,6 +7,8 @@ const zlib = require('zlib');
 const { WebSocketServer } = require('ws');
 const court = require('./src/court');
 
+const gzip = require('util').promisify(zlib.gzip);
+
 const PORT = Number(process.env.PORT || 7870);
 const PUBLIC = path.join(__dirname, 'public');
 const TYPES = {
@@ -44,13 +46,25 @@ const server = http.createServer((req, res) => {
 
   const file = url === '/' || /^\/s\/[A-Za-z0-9]{1,8}\/?$/.test(url) ? path.join(PUBLIC, 'index.html') : path.join(PUBLIC, url);
   if (url.includes('\0') || !file.startsWith(PUBLIC + path.sep)) return send(res, 404, TYPES['.txt'], 'غير موجود');
-  fs.readFile(file, (e, data) => {
-    if (e) return send(res, 404, TYPES['.txt'], 'غير موجود');
-    const type = TYPES[path.extname(file)] || 'application/octet-stream';
-    if (!/\bgzip\b/.test(req.headers['accept-encoding'] || '')) return send(res, 200, type, data);
-    send(res, 200, type, zlib.gzipSync(data), { 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' });
-  });
+  serveFile(req, res, file, url.startsWith('/vendor/') ? { 'Cache-Control': 'public, max-age=31536000, immutable' } : {});
 });
+
+/** الضغط مرة واحدة لكل ملف وخارج الخيط الرئيسي: ضغط ملف كبير مع كل طلب كان سيوقف الصوت عن كل القاعات. */
+const packed = new Map(); // الملف -> { mtime, body: وعد }
+async function serveFile(req, res, file, extra) {
+  try {
+    const { mtimeMs } = await fs.promises.stat(file);
+    const ext = path.extname(file);
+    const type = TYPES[ext] || 'application/octet-stream';
+    if (ext === '.gz' || ext === '.png' || !/\bgzip\b/.test(req.headers['accept-encoding'] || '')) return send(res, 200, type, await fs.promises.readFile(file), extra);
+    let p = packed.get(file);
+    if (!p || p.mtime !== mtimeMs) packed.set(file, p = { mtime: mtimeMs, body: fs.promises.readFile(file).then(gzip) });
+    send(res, 200, type, await p.body, { ...extra, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' });
+  } catch {
+    packed.delete(file);
+    send(res, 404, TYPES['.txt'], 'غير موجود');
+  }
+}
 
 // ------------------------------------------------------------------ الاتصالات
 

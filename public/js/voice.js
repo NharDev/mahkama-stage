@@ -23,6 +23,7 @@ const Voice = (() => {
   /** يجب أن تُستدعى من ضغطة، وإلا أبقى المتصفح الصوت متوقفًا. */
   api.unlock = async () => {
     blocked = false;
+    api.preload();
     for (const g of gets.values()) playAudio(g.audio);
     if (!window.AudioWorkletNode) return;
     if (!play) {
@@ -41,9 +42,11 @@ const Voice = (() => {
   api.receive = (buffer) => {
     const bytes = new Uint8Array(buffer);
     const num = bytes[0] | (bytes[1] << 8);
-    heard.set(num, performance.now());
     if (play && play.node) {
       const pcm = Adpcm.decode(bytes.slice(2));
+      let sum = 0;
+      for (let i = 0; i < pcm.length; i += 4) sum += pcm[i] * pcm[i];
+      if (Math.sqrt(sum / (pcm.length / 4)) > 0.004) heard.set(num, performance.now());
       const vol = volumeOf(nums.get(num));
       if (vol !== 1) for (let i = 0; i < pcm.length; i++) pcm[i] *= vol;
       play.node.port.postMessage({ id: num, pcm }, [pcm.buffer]);
@@ -88,7 +91,12 @@ const Voice = (() => {
     sends.set(id, s);
     if (relayOnly) return setRelay(id, s, true);
     s.timer = setTimeout(() => setRelay(id, s, true), 4000);
-    s.sender = pc.addTransceiver(mic.track, { direction: 'sendonly', streams: [mic.out] }).sender;
+    const tr = pc.addTransceiver(mic.track, { direction: 'sendonly', streams: [mic.out], sendEncodings: [{ maxBitrate: 64_000, priority: 'high', networkPriority: 'high' }] });
+    s.sender = tr.sender;
+    // RED يرسل كل مقطع مرتين، فإذا ضاعت حزمة في الشبكة لا يضيع معها حرف
+    const codecs = RTCRtpSender.getCapabilities?.('audio')?.codecs;
+    const red = codecs?.filter((c) => c.mimeType === 'audio/red') || [];
+    if (red.length && tr.setCodecPreferences) try { tr.setCodecPreferences([...red, ...codecs.filter((c) => !red.includes(c))]); } catch { /* يبقى Opus وحده */ }
     applySend(id, s);
     pc.onicecandidate = (e) => { if (e.candidate) api.signal(id, { sid: s.sid, side: 'get', candidate: e.candidate }); };
     pc.onconnectionstatechange = () => {
@@ -135,7 +143,9 @@ const Voice = (() => {
         gets.set(from, g);
         sink(audio);
         applyGet(from, g);
-        pc.ontrack = (e) => { audio.srcObject = new MediaStream([e.track]); playAudio(audio); };
+        pc.ontrack = (e) => {
+          // مخزن 120 مللي ثانية يمتص تأخر الحزم بدل أن يقطع الكلام
+          if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 120; audio.srcObject = new MediaStream([e.track]); playAudio(audio); };
         pc.onicecandidate = (e) => { if (e.candidate) api.signal(from, { sid: g.sid, side: 'send', candidate: e.candidate }); };
         await pc.setRemoteDescription(data.description);
         await flushIce(g);
@@ -174,25 +184,31 @@ const Voice = (() => {
   };
   /** شخص أعاد فتح صفحته: اتصالاته القديمة ماتت. */
   api.reset = (id) => { closeSend(id); closeGet(id); };
-  api.stats = () => ({ sends: [...sends.values()].map((s) => [s.pc.connectionState, s.relay]), gets: [...gets.values()].map((g) => [g.pc.connectionState, g.audio.muted]) });
+  api.route = (id) => (gets.get(id)?.pc.connectionState === 'connected' ? 'صوته يصلك باتصال مباشر.' : performance.now() - (heard.get([...nums].find(([, x]) => x === id)?.[0]) || -1e9) < 60_000 ? 'صوته يصلك عبر الخادم لأن شبكة أحدكما تمنع الاتصال المباشر، وقد يتأخر.' : '');
+  api.stats = () => ({ engine: mic && mic.engine, sends: [...sends.values()].map((s) => [s.pc.connectionState, s.relay]), gets: [...gets.values()].map((g) => [g.pc.connectionState, g.audio.muted]) });
 
   // ---------------------------------------------------------------- المايك
-  // المايك ← عزل الضجيج ← توضيح الكلام ← القوة ← البوابة ← WebRTC
+  // العزل الذكي: المايك ← DeepFilterNet3 ← WebRTC. غيره: مسار المتصفح كما هو، بلا أي معالجة منا.
+  // جُرّبت بوابة هدوء وضاغط ومعادل صوت هنا فقصّت الحروف، فلا تُعدها بلا قياس.
 
-  let wasm = null;
-  const SIMD = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]);
-  const loadWasm = () => {
-    wasm = wasm || fetch(`/vendor/rnnoise${WebAssembly.validate(SIMD) ? '_simd' : ''}.wasm`).then((r) => { if (!r.ok) throw new Error('wasm'); return r.arrayBuffer(); });
-    wasm.catch(() => { wasm = null; });
-    return wasm;
+  const DFN = '/vendor/dfn-0.2.0/';
+  let brain = null; // وعد بمكتبة العزل بعد تنزيلها (نحو 11 ميغابايت، مرة واحدة ثم من ذاكرة المتصفح)
+  let brainReady = false;
+  let tooSlow = false;
+  api.preload = () => {
+    if (Prefs.sound.noise !== 'pro' || tooSlow || !window.AudioWorkletNode) return null;
+    brain = brain || Promise.all([
+      import(`${DFN}deepfilternet.js`),
+      ...['df_bg.wasm', 'DeepFilterNet3_onnx.tar.gz'].map((f) => fetch(`${DFN}assets/deepfilternet/${f}`).then((r) => { if (!r.ok) throw new Error(f); return r.arrayBuffer(); }))
+    ]).then(([m]) => { brainReady = true; return m; });
+    brain.catch(() => { brain = null; });
+    return brain;
   };
-  /** 0 مغلقة تمامًا، و 100 لا تفتح إلا لصوت عالٍ. */
-  api.gateLevel = () => (Prefs.sound.gate ? 10 ** ((-70 + Prefs.sound.gate * 0.4) / 20) : 0);
   api.scale = (level) => Math.max(0, Math.min(100, ((20 * Math.log10(Math.max(level, 1e-5)) + 70) / 60) * 100));
 
   async function grab(deviceId) {
     const c = Prefs.sound;
-    const audio = { channelCount: 1, echoCancellation: c.echo, autoGainControl: c.agc, noiseSuppression: c.noise === 'basic' };
+    const audio = { channelCount: 1, echoCancellation: c.echo, autoGainControl: c.agc, noiseSuppression: c.noise === 'basic' || (c.noise === 'pro' && !brainReady) };
     if (deviceId) audio.deviceId = { exact: deviceId };
     try {
       return await navigator.mediaDevices.getUserMedia({ audio });
@@ -207,40 +223,46 @@ const Voice = (() => {
     if (!navigator.mediaDevices || !window.AudioWorkletNode) throw new Error('المايك يحتاج رابط https ومتصفحًا حديثًا.');
     const c = Prefs.sound;
     const stream = await grab(c.mic);
-    const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+    // مخزن أكبر قليلًا: جهاز مشغول بلعبة لا يُسقط أجزاءً من الكلام
+    const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 0.04 });
     const g = { ctx, stream, monitor: null };
     try {
       await ctx.audioWorklet.addModule('/js/worklets.js');
-      const chain = [ctx.createMediaStreamSource(stream)];
-      if (c.noise === 'pro') {
+      let end = ctx.createMediaStreamSource(stream);
+      let clean = false;
+      if (c.noise === 'pro' && brainReady) {
         try {
-          const [wasmBinary] = await Promise.all([loadWasm(), ctx.audioWorklet.addModule('/vendor/rnnoise-worklet.js')]);
-          chain.push(new AudioWorkletNode(ctx, '@sapphi-red/web-noise-suppressor/rnnoise', { channelCount: 1, channelCountMode: 'explicit', outputChannelCount: [1], processorOptions: { maxChannels: 1, wasmBinary } }));
-        } catch {
+          const { createDeepFilterNetAudioWorklet } = await brain;
+          const df = await createDeepFilterNetAudioWorklet(ctx, {
+            speechAttenuationDb: 25, pauseAttenuationDb: 45,
+            onOverload: () => { if (g !== mic && g !== probe) return; tooSlow = true; brainReady = false; api.onnotice?.('جهازك مشغول الآن، فحوّلنا إلى عزل المتصفح كي لا يتقطع صوتك.'); api.apply('noise'); }
+          });
+          end = end.connect(df.node);
+          await df.ready;
+          clean = true;
+        } catch (e) {
+          console.warn('dfn', e);
+          brainReady = false;
+          tooSlow = true;
           await stream.getAudioTracks()[0].applyConstraints({ noiseSuppression: true, echoCancellation: c.echo, autoGainControl: c.agc }).catch(() => {});
-          api.onnotice?.('العزل المتقدم لا يعمل على هذا المتصفح، فاستعملنا العزل العادي.');
+          end = ctx.createMediaStreamSource(stream);
         }
-      }
-      if (c.clear) {
-        chain.push(
-          new BiquadFilterNode(ctx, { type: 'highpass', frequency: 85 }),
-          new BiquadFilterNode(ctx, { type: 'peaking', frequency: 3000, Q: 0.8, gain: 3 }),
-          new DynamicsCompressorNode(ctx, { threshold: -28, knee: 12, ratio: 3, attack: 0.005, release: 0.2 })
-        );
+      } else if (c.noise === 'pro' && !tooSlow) {
+        // لا ننتظر التنزيل: نبدأ بعزل المتصفح ثم ننتقل وحدنا
+        api.preload()?.then(() => { if (g === mic || g === probe) api.apply('noise'); }).catch(() => {});
       }
       g.gain = new GainNode(ctx, { gain: c.gain / 100 });
-      g.gate = new AudioWorkletNode(ctx, 'gate', { channelCount: 1, channelCountMode: 'explicit', outputChannelCount: [1] });
-      g.gate.port.postMessage(api.gateLevel());
-      chain.push(g.gain, g.gate, new DynamicsCompressorNode(ctx, { threshold: -4, knee: 0, ratio: 20, attack: 0.002, release: 0.1 }));
-      chain.reduce((a, b) => a.connect(b));
-      const end = chain.at(-1);
-      const dest = new MediaStreamAudioDestinationNode(ctx, { channelCount: 1 });
-      end.connect(dest);
+      end = end.connect(g.gain);
+      if (c.gain > 100) end = end.connect(new DynamicsCompressorNode(ctx, { threshold: -3, knee: 0, ratio: 20, attack: 0.002, release: 0.1 }));
       g.end = end;
-      g.out = dest.stream;
-      g.track = dest.stream.getAudioTracks()[0];
+      if (clean || c.gain !== 100) {
+        const dest = new MediaStreamAudioDestinationNode(ctx, { channelCount: 1 });
+        end.connect(dest);
+        g.out = dest.stream;
+      } else g.out = new MediaStream([stream.getAudioTracks()[0].clone()]);
+      g.track = g.out.getAudioTracks()[0];
       g.track.contentHint = 'speech';
-      // المقياس يأخذ الصوت قبل البوابة ليرى المستخدم أين يقع صوته منها
+      g.engine = clean ? 'dfn3' : 'browser';
       const meter = new AudioWorkletNode(ctx, 'meter', { numberOfOutputs: 0 });
       g.gain.connect(meter);
       meter.port.onmessage = ({ data }) => { if (g === (mic || probe)) api.onmeter?.(data); };
@@ -254,17 +276,19 @@ const Voice = (() => {
   }
   function dispose(g) {
     g.stream.getTracks().forEach((t) => { t.onended = null; t.stop(); });
+    g.out?.getTracks().forEach((t) => t.stop());
     g.ctx.close().catch(() => {});
   }
   function onFrame(data) {
     let sum = 0;
     for (let i = 0; i < data.length; i += 2) sum += data[i] * data[i];
     const level = Math.sqrt(sum / (data.length / 2)) / 32768;
-    if (level > 0.003) hold = 20;
-    const talking = hold > 0 && mic.track.enabled;
+    if (level > 0.004) hold = 6;
+    const live = mic.track.enabled;
+    // الطريق الاحتياطي يرسل كل شيء ما دامت الكلمة له، كي لا يضيع أول حرف
+    if (live && [...sends.values()].some((s) => s.relay)) api.onframe(Adpcm.encode(data));
+    if (api.onlevel) api.onlevel(live && hold > 0);
     if (hold) hold--;
-    if (talking && [...sends.values()].some((s) => s.relay)) api.onframe(Adpcm.encode(data));
-    if (api.onlevel) api.onlevel(talking && level > 0.003);
   }
 
   // التشغيل وتغيير الإعدادات بالدور، كي لا يُفتح مايكان معًا
@@ -302,10 +326,11 @@ const Voice = (() => {
   /** يطبّق إعدادًا تغيّر: بعضها يتحرك مباشرة، وبعضها يحتاج إعادة فتح المايك. */
   api.apply = (k) => {
     const g = mic || probe;
-    if (g) { g.gain.gain.setTargetAtTime(Prefs.sound.gain / 100, g.ctx.currentTime, 0.02); g.gate.port.postMessage(api.gateLevel()); }
+    if (g) { g.gain.gain.setTargetAtTime(Prefs.sound.gain / 100, g.ctx.currentTime, 0.02); }
     for (const [id, x] of gets) applyGet(id, x);
     if (k === 'out' || k === 'all') setOut();
-    if (['mic', 'noise', 'echo', 'agc', 'clear', 'all'].includes(k)) inLine(rebuild).catch((e) => api.onnotice?.(e.message));
+    if (k === 'noise') api.preload();
+    if (['mic', 'noise', 'echo', 'agc', 'boost', 'all'].includes(k)) inLine(rebuild).catch((e) => api.onnotice?.(e.message));
   };
   api.canPickOut = 'setSinkId' in HTMLMediaElement.prototype;
   function setOut() {

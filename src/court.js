@@ -261,6 +261,7 @@ function patrol(room, t) {
 function canSpeak(room, p) {
   if (!p || !p.connected) return false;
   if (p.role === 'judge') return true;
+  if (p.role === 'audience') return false; // الجمهور يستمع، ولا يتكلم إلا بعد أن يلبّي استدعاء
   if (p.silenced || p.afk || room.silence) return false;
   if (room.objection) return room.objection.by === p.id;
   if (room.phase === 'deliberation') return PANEL.has(p.role);
@@ -502,6 +503,7 @@ const presidentActs = {
     const t = byId(room, d.id);
     if (!t || t.role === 'judge') return null;
     if (d.on === false) { room.floor.delete(t.id); return OK; }
+    if (t.role === 'audience') return err('الجمهور لا يتكلم. أرسل له استدعاءً أولًا.');
     if (d.solo === true) room.floor.clear();
     t.silenced = false;
     giveFloor(room, t, d.seconds);
@@ -521,6 +523,8 @@ const presidentActs = {
       log(room, 'role', `${t.name}: ${ROLES[r.role].label}`);
       return OK;
     }
+    // قبول يد من الجمهور استدعاءٌ له شاهدًا، ويأخذ الكلمة حين يلبّيه
+    if (t.role === 'audience') return presidentActs.summon(room, p, { id: t.id, role: 'witness', note: HANDS[r.kind], seconds: d.seconds });
     t.silenced = false;
     giveFloor(room, t, d.seconds);
     log(room, 'floor', `الكلمة لـ ${t.name} (${HANDS[r.kind]})`);
@@ -541,8 +545,9 @@ const presidentActs = {
   summon(room, p, d) {
     const t = byId(room, d.id);
     if (!t || !has(ROLES, d.role) || d.role === 'judge' || t.role === 'judge') return null;
+    if (d.role === 'audience') return err('اختر دورًا في القضية للاستدعاء.');
     if (t.role !== d.role && countRole(room, d.role) >= ROLES[d.role].max) return err('لا يوجد مقعد فارغ لهذا الدور.');
-    t.summon = { role: d.role, note: clean(d.note, 160) };
+    t.summon = { role: d.role, note: clean(d.note, 160), seconds: Number(d.seconds) || 0 };
     log(room, 'role', `أرسلت المحكمة استدعاءً إلى ${t.name}: ${ROLES[d.role].label}`);
     emit(room, 'fx', { kind: 'summon' }, t.id);
     return OK;
@@ -751,10 +756,12 @@ const playerActs = {
   },
   answer_summon(room, p, d) {
     if (!p.summon) return null;
-    const { role } = p.summon;
+    const { role, seconds } = p.summon;
+    const called = p.role === 'audience' && role !== 'juror';
     p.summon = null;
     if (d.accept !== true) { log(room, 'role', `اعتذر ${p.name} عن الاستدعاء`); return OK; }
     const res = setRole(room, p, role);
+    if (res.ok && called && !FREE_PHASES.has(room.phase) && room.phase !== 'deliberation') giveFloor(room, p, seconds);
     if (res.ok) log(room, 'role', `لبّى ${p.name} الاستدعاء: ${ROLES[role].label}`);
     return res;
   },

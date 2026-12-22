@@ -24,7 +24,7 @@ test('رابط الدور يدخل صاحبه بدوره، والرئيس وحد
 });
 
 test('رفع اليد ثم إعطاء الكلمة', () => {
-  const { room, judge, people: [aud] } = setup('audience');
+  const { room, judge, people: [aud] } = setup('witness');
   go(room, judge, 'phase', { phase: 'opening' });
   go(room, aud, 'hand', { kind: 'speak' });
   assert.equal(court.view(room, aud).requests.length, 0);
@@ -34,6 +34,21 @@ test('رفع اليد ثم إعطاء الكلمة', () => {
   room.floor.get(aud.id).endsAt = Date.now() - 1;
   assert.equal(court.tick(room), true);
   assert.equal(court.canSpeak(room, aud), false);
+});
+
+test('الجمهور لا يتكلم في أي مرحلة إلا بعد أن يلبّي الاستدعاء', () => {
+  const { room, judge, people: [aud] } = setup('audience');
+  go(room, judge, 'open_floor', { on: true });
+  for (const phase of ['prep', 'opening', 'recess', 'closed']) { room.phase = phase; assert.equal(court.canSpeak(room, aud), false, phase); }
+  room.phase = 'opening';
+  go(room, judge, 'open_floor', { on: false });
+  assert.ok(go(room, judge, 'floor', { id: aud.id, seconds: 60 }).error);
+  go(room, aud, 'hand', { kind: 'speak' });
+  go(room, judge, 'request', { id: room.requests[0].id, accept: true, seconds: 60 });
+  assert.equal(court.canSpeak(room, aud), false, 'الاستدعاء وحده لا يكفي قبل قبوله');
+  go(room, aud, 'answer_summon', { accept: true });
+  assert.equal(aud.role, 'witness');
+  assert.equal(court.canSpeak(room, aud), true);
 });
 
 test('الاعتراض يوقف المتكلم ووقته، والقبول أو الرفض يعيده', () => {
@@ -195,6 +210,8 @@ test('الخادم لا يمرر صوت من لا يملك الكلمة', async 
   await wait();
   a.say('join', { code: j.code, name: 'أ', device: dev(1) });
   b.say('join', { code: j.code, name: 'ب', device: dev(2) });
+  await wait();
+  j.say('role', { id: a.state.me.id, role: 'witness' });
   a.say('mic', { on: true });
   await wait();
   a.send(Buffer.alloc(324));

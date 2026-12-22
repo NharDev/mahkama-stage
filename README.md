@@ -12,4 +12,4 @@
 - `public/js/voice.js`: الصوت WebRTC مباشر بين الأجهزة، ومن تمنعه شبكته يمر صوته عبر الخادم (`adpcm.js` و `worklets.js`). لاختبار الطريق الاحتياطي أضف `?relay` للرابط.
 - كل شيء في الذاكرة: إعادة تشغيل الخادم تنهي الجلسات.
 - الحارس في `src/court.js`: جهاز واحد لكل حساب، موافقة القاضي على الباب، سؤال «هل أنت هنا؟» ثم AFK، وتفقّد الحضور.
-- `public/js/prefs.js` و `settings.js`: إعدادات المايك والواجهة. العزل المتقدم RNNoise من حزمة `@sapphi-red/web-noise-suppressor` (رخصتها في `public/vendor`).
+- `public/js/prefs.js` و `settings.js`: إعدادات المايك والواجهة. العزل الذكي DeepFilterNet3 من حزمة `@workadventure/noise-suppression` (رخصتها في `public/vendor/dfn-0.2.0`)، ويُنزَّل مرة واحدة (نحو 11 ميغابايت). لا تُضف بوابة صوت أو ضاغطًا بعده: جُرّبا وأضعفا وضوح الكلام.
