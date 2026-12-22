@@ -342,6 +342,26 @@ const presidentActs = {
     room.court = clean(d.court, 40) || room.court;
     room.title = clean(d.title, 80) || room.title;
     room.charge = clean(d.charge, 160);
+    log(room, 'court', `عدّل الرئيس بيانات القضية: ${room.court}، ${room.title}`);
+    return OK;
+  },
+  /** قضية جديدة في الروم نفسه: يبقى الحاضرون والرمز والمحادثة، ويُصفّر كل ما يخص القضية السابقة. */
+  new_case(room, p, d) {
+    const title = clean(d.title, 80);
+    if (!title) return err('اكتب عنوان القضية الجديدة.');
+    Object.assign(room, {
+      court: clean(d.court, 40) || room.court, title, charge: clean(d.charge, 160),
+      caseNo: `${crypto.randomInt(100, 999)}/${new Date().getFullYear()}`,
+      phase: 'prep', beforeRecess: null, openedAt: 0, openFloor: false, silence: false, pausedAt: 0,
+      stand: null, requests: [], objection: null, evidence: [], shown: null, vote: null, votes: [], verdicts: []
+    });
+    room.floor.clear();
+    for (const x of room.players) {
+      if (d.reset && x.role !== 'judge') setRole(room, x, 'audience');
+      Object.assign(x, { summon: null, sworn: false, silenced: false, warnings: 0, objectAt: 0 });
+    }
+    log(room, 'phase', `قضية جديدة: ${title}`);
+    emit(room, 'fx', { kind: 'phase', label: title });
     return OK;
   },
   floor(room, p, d) {

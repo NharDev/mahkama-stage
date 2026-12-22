@@ -116,3 +116,4 @@ dialog h2{font-size:20px;font-weight:600;padding-inline-end:46px}dialog h3{font-
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 @media print{body>*:not(dialog){display:none!important}dialog{position:static;background:none;color:#000;max-height:none;width:100%}dialog>*:not(#doc){display:none!important}.paper small{color:#444}}
+.pair{display:flex;align-items:center;gap:6px}.pair .row{flex:1}.pair select{width:118px;flex:none;min-height:36px;padding:3px 8px;font-size:13px}.hint{font-size:13.500px;color:var(--soft)}

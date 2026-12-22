@@ -281,6 +281,8 @@ function panel() {
   const el = $('#panel');
   const stick = el.scrollHeight - el.scrollTop - el.clientHeight < 60 || el.dataset.tab !== tab;
   let html = '';
+  // لا نعيد الرسم والقاضي يختار رتبة، كي لا تُغلق القائمة في وجهه
+  if (tab === 'people' && el.dataset.tab === tab && el.contains(document.activeElement) && document.activeElement.tagName === 'SELECT') return;
   if (tab === 'chat') {
     html = chats.length ? chats.map((m) => `<article class="msg ch-${m.ch}"><b class="r-${m.role}">${esc(m.name)}</b><small>${ROLES[m.role].label}${m.ch !== 'public' ? `، ${CH[m.ch]}` : ''}، ${clock(m.at)}</small><p>${esc(m.text)}</p></article>`).join('') : '<p class="none">لا رسائل بعد. المحامي وموكّله لهما قناة خاصة لا يراها الطرف الآخر.</p>';
   } else if (tab === 'log') {
@@ -291,7 +293,7 @@ function panel() {
   } else {
     html = Object.keys(ROLES).map((r) => {
       const l = S.players.filter((p) => p.role === r);
-      return l.length ? `<h4>${ROLES[r].label}</h4>${l.map((p) => `<button type="button" class="row${p.on ? '' : ' away'}" data-act="person" data-id="${p.id}" data-k="r${p.id}" data-num="${p.num}"><span class="face">${Art.pfp(p.look)}</span><b>${esc(p.name)}</b>${p.warnings ? `<small>إنذارات: ${p.warnings}</small>` : ''}${p.silenced ? icon('quiet') : p.hand ? icon('hand') : p.mic ? icon('mic') : ''}</button>`).join('')}` : '';
+      return l.length ? `<h4>${ROLES[r].label}</h4>${l.map((p) => `<div class="pair"><button type="button" class="row${p.on ? '' : ' away'}" data-act="person" data-id="${p.id}" data-k="r${p.id}" data-num="${p.num}"><span class="face">${Art.pfp(p.look)}</span><b>${esc(p.name)}</b>${p.warnings ? `<small>إنذارات: ${p.warnings}</small>` : ''}${p.silenced ? icon('quiet') : p.hand ? icon('hand') : p.mic ? icon('mic') : ''}</button>${chief() && r !== 'judge' ? `<select data-change="setrole" data-id="${p.id}" aria-label="رتبة ${esc(p.name)}">${options(roleNames(), r)}</select>` : ''}</div>`).join('')}` : '';
     }).join('');
   }
   paint(el, html);
@@ -359,7 +361,8 @@ const dialogs = {
   object: () => `<h2>ما سبب الاعتراض؟</h2><p>يتوقف المتكلم ووقته حتى يقرر القاضي.</p><div class="grid">${Object.entries(OBJECTIONS).filter(([k]) => k !== 'other').map(([k, l]) => btn('object', null, l, 'ghost', `data-kind2="${k}"`)).join('')}</div><form data-form="object">${field('سبب آخر', '<input name="note" required maxlength="120">')}<button class="no wide">اعترض بهذا السبب</button></form>`,
   hand: () => `<h2>ماذا تطلب؟</h2><form data-form="hand">${field('ملاحظة للقاضي', '<input name="note" maxlength="120" placeholder="اختياري">')}<div class="grid">${Object.entries(HANDS).filter(([k]) => k !== 'role').map(([k, l]) => `<button name="kind" value="${k}" class="ghost">${l}</button>`).join('')}</div>${field('أو اطلب دورًا في القضية', `<select name="role">${options(roleNames([S.me.role]))}</select>`)}<button name="kind" value="role" class="ghost wide">اطلب هذا الدور</button></form>`,
   evidence: () => `<h2>قدّم دليلًا</h2><form data-form="evidence">${field('عنوان الدليل', '<input name="title" required maxlength="60">')}${field('شرح قصير', '<textarea name="desc" maxlength="400" rows="3"></textarea>')}${field('صورة', '<input type="file" name="file" accept="image/*">')}<button class="solid wide">${chief() ? 'أضفه واعرضه' : 'قدّمه للقاضي'}</button></form>`,
-  case: () => `<h2>بيانات القضية</h2><form data-form="case">${field('اسم المحكمة', `<input name="court" maxlength="40" value="${esc(S.court)}">`)}${field('عنوان القضية', `<input name="title" maxlength="80" value="${esc(S.title)}">`)}${field('التهمة', `<textarea name="charge" maxlength="160" rows="2">${esc(S.charge)}</textarea>`)}<button class="solid wide">احفظ</button></form>`,
+  case: () => `<h2>بيانات القضية</h2><form data-form="case">${field('اسم المحكمة', `<input name="court" maxlength="40" value="${esc(S.court)}">`)}${field('عنوان القضية', `<input name="title" maxlength="80" value="${esc(S.title)}">`)}${field('التهمة', `<textarea name="charge" maxlength="160" rows="2">${esc(S.charge)}</textarea>`)}<button class="solid wide">احفظ التعديل</button></form>
+    <h3>قضية جديدة في الروم نفسه</h3><form data-form="newcase">${field('عنوان القضية الجديدة', '<input name="title" required maxlength="80">')}${field('التهمة', '<input name="charge" maxlength="160">')}<label class="check"><input type="checkbox" name="reset"> أرجع الجميع إلى الجمهور لأوزّع الرتب من جديد</label><p class="hint">يبقى الحاضرون والرمز كما هم، وتُمسح أدلة القضية الحالية وتصويتاتها وأحكامها.</p><button class="ghost wide">ابدأ القضية الجديدة</button></form>`,
   vote: () => `<h2>افتح تصويتًا</h2><form data-form="vote">
     ${field('النوع', '<select name="kind" data-change="votekind"><option value="verdict">إدانة: مذنب أو غير مذنب</option><option value="motion">قرار: موافق أو غير موافق</option><option value="custom">خيارات تكتبها أنت</option></select>')}
     ${field('السؤال', '<input name="question" maxlength="140" value="هل المتهم مذنب؟">')}
@@ -504,8 +507,17 @@ document.addEventListener('change', (e) => {
     $('#customopts').hidden = e.target.value !== 'custom';
     e.target.form.question.value = e.target.value === 'verdict' ? 'هل المتهم مذنب؟' : '';
   }
+  if (kind === 'setrole') {
+    const role = e.target.value;
+    const { id } = e.target.dataset;
+    e.target.value = (byId(id) || {}).role;
+    e.target.blur();
+    say('role', { id, role });
+  }
   if (kind === 'decision') $('#sentence').hidden = e.target.value !== 'guilty';
 });
+
+$('#panel').addEventListener('focusout', () => setTimeout(() => { if (S) panel(); }));
 
 const forms = {
   create(f) { store.set('name', f.name); enter('create', { ...f, look: myLook }); },
@@ -522,6 +534,7 @@ const forms = {
   object(f) { say('object', { kind: 'other', note: f.note }); close(); },
   hand(f) { say('hand', f); close(); },
   case(f) { say('edit_case', f); close(); },
+  newcase(f) { say('new_case', { ...f, reset: !!f.reset }); close(); },
   vote(f) { say('vote_open', { ...f, secret: !!f.secret, options: (f.options || '').split('\n') }); close(); },
   verdict(f) { say('verdict', f); close(); },
   async evidence(f) {

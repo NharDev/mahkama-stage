@@ -97,6 +97,21 @@ test('الاستدعاء والقَسَم والدليل والحكم', () => {
   assert.equal(room.verdicts[0].label, 'إدانة');
 });
 
+test('قضية جديدة في الروم نفسه تصفّر القضية وتبقي الحاضرين', () => {
+  const { room, judge, people: [law, def] } = setup('defense', 'defendant');
+  go(room, judge, 'phase', { phase: 'defense' });
+  go(room, law, 'evidence', { title: 'ورقة' });
+  go(room, judge, 'verdict', { id: def.id, decision: 'acquitted' });
+  const { code } = room;
+  assert.ok(go(room, law, 'new_case', { title: 'س' }).error);
+  assert.ok(go(room, judge, 'new_case', { title: 'قضية ثانية', court: 'محكمة الحارة' }).ok);
+  assert.deepEqual([room.code, room.title, room.court, room.phase], [code, 'قضية ثانية', 'محكمة الحارة', 'prep']);
+  assert.deepEqual([room.evidence.length, room.verdicts.length, room.floor.size, room.players.length], [0, 0, 0, 3]);
+  assert.equal(law.role, 'defense');
+  go(room, judge, 'new_case', { title: 'ثالثة', reset: true });
+  assert.deepEqual([judge.role, law.role, def.role], ['judge', 'audience', 'audience']);
+});
+
 test('ثلاثة إنذارات تخرج صاحبها، وغياب الرئيس ينقل الرئاسة', () => {
   const { room, judge, people: [a, b] } = setup('audience', 'associate');
   for (let i = 0; i < 3; i++) go(room, judge, 'warn', { id: a.id });
