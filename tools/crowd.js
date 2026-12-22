@@ -15,7 +15,7 @@ people.forEach(([name, role], i) => setTimeout(() => {
   const say = (type, payload = {}) => ws.send(JSON.stringify({ type, payload }));
   let voted = null;
   let asked = false;
-  ws.on('open', () => say('join', { code, name, look: (i * 7919 + 1234) % 8400 }));
+  ws.on('open', () => say('join', { device: require('crypto').randomBytes(16).toString('hex'), code, name, look: (i * 7919 + 1234) % 8400 }));
   ws.on('message', (raw, bin) => {
     if (bin) return;
     const { type, payload: s } = JSON.parse(raw);

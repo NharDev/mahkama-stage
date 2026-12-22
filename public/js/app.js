@@ -1,10 +1,11 @@
-/* global CATALOG, Art, Voice, Sfx */
+/* global CATALOG, Art, Voice, Sfx, Prefs */
 const { ROLES, PHASES, OBJECTIONS, HANDS, DECISIONS } = CATALOG;
 const $ = (s, r = document) => r.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const icon = Art.icon;
 const ORDER = ['opening', 'prosecution', 'witnesses', 'defense', 'lastword', 'deliberation', 'verdict', 'closed'];
 const CH = { public: 'القاعة', bench: 'هيئة المحكمة', prosecution: 'فريق الادعاء', defense: 'فريق الدفاع' };
+const NET = ['اتصال جيد', 'اتصال متوسط', 'اتصال ضعيف'];
 const RULES = { majority: 'أغلبية', twothirds: 'ثلثان', unanimous: 'إجماع' };
 const WHO = { panel: 'هيئة المحكمة والمحلّفون', jury: 'المحلّفون فقط', bench: 'القضاة فقط', all: 'كل من في القاعة' };
 
@@ -19,6 +20,8 @@ let session = null; // { code, token }
 let wantMic = false;
 let selfTalking = false;
 let retry = 0;
+let waiting = null; // { code, court } على الباب بانتظار القاضي
+let beatAt = 0;
 const store = {
   get: (k, s = localStorage) => { try { return JSON.parse(s.getItem(k)); } catch { return null; } },
   set: (k, v, s = localStorage) => { try { s.setItem(k, JSON.stringify(v)); } catch { /* التخزين مقفل */ } },
@@ -55,6 +58,7 @@ const btn = (act, ic, label, cls = '', data = '') => `<button type="button" clas
 // ------------------------------------------------------------------ الاتصال
 
 function connect(then) {
+  beatAt = 0;
   ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`);
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => { retry = 0; then && then(); };
@@ -64,21 +68,47 @@ function connect(then) {
     if (on[type]) on[type](payload);
   };
   ws.onclose = () => {
+    if (waiting) { const { code } = waiting; waiting = null; home(code); return toast('انقطع الاتصال أثناء الانتظار، جرّب مرة ثانية.'); }
     if (!session) return;
     document.body.classList.add('offline');
-    setTimeout(() => connect(() => say('join', { code: session.code, token: session.token })), Math.min(8000, 700 * 2 ** retry++));
+    setTimeout(() => connect(() => say('join', { code: session.code, token: session.token, device: Prefs.device })), Math.min(8000, 700 * 2 ** retry++));
   };
 }
+/** نبضة من جهة المتصفح: إذا لم يرد الخادم 15 ثانية فالاتصال ميت ولو بدا مفتوحًا، فنعيده. */
+setInterval(() => {
+  if (!ws || ws.readyState !== 1 || !(session || waiting)) return;
+  if (!beatAt) { beatAt = Date.now(); ws.send('{"type":"beat"}'); } else if (Date.now() - beatAt > 15_000) lost();
+}, 5000);
+function lost() {
+  if (!ws || ws.readyState > 1) return;
+  const dead = ws;
+  const { onclose } = dead;
+  dead.onclose = dead.onmessage = null;
+  dead.close();
+  onclose();
+}
+addEventListener('offline', lost);
+
+/** نخبر الحارس أن صاحب الجهاز يتحرك أو يتكلم. */
+let aliveAt = 0;
+function active(talk) {
+  if (!S || Date.now() - aliveAt < 10_000 || !ws || ws.readyState !== 1) return;
+  aliveAt = Date.now();
+  ws.send(JSON.stringify({ type: 'alive', payload: { talk } }));
+}
+for (const k of ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart']) addEventListener(k, () => active(false), { passive: true });
+
 function enter(type, payload) {
   Voice.unlock().catch(() => {});
-  const go = () => say(type, payload);
+  const go = () => say(type, { ...payload, device: Prefs.device });
   if (ws && ws.readyState === 1) go(); else connect(go);
 }
 function quit(text) {
   session = null;
+  if ($('#check').open) $('#check').close();
   S = null;
   wantMic = false;
-  Voice.stop();
+  Voice.quit();
   store.del('session', sessionStorage);
   if ($('#dlg').open) $('#dlg').close();
   $('#splash').hidden = true;
@@ -89,7 +119,11 @@ function quit(text) {
 }
 
 const on = {
+  beat() { beatAt = 0; },
+  waiting(d) { waiting = d; home(); },
+  refused(d) { const { code } = waiting || {}; waiting = null; home(code); toast(d.text); },
   joined(d) {
+    waiting = null;
     session = d;
     document.body.classList.remove('offline');
     store.set('session', d, sessionStorage);
@@ -102,7 +136,7 @@ const on = {
     S = s;
     skew = s.now - Date.now();
     if (first) { $('#home').hidden = true; $('#home').innerHTML = ''; $('#room').hidden = false; if (chief()) tab = 'people'; }
-    Voice.allow(s.me.speak);
+    Voice.sync(s);
     render();
     if (first && chief() && s.players.length === 1) openDialog('invite');
   },
@@ -110,9 +144,11 @@ const on = {
   log(e) { logs.push(e); if (S && tab === 'log') panel(); },
   chat(m) {
     chats.push(m);
-    if (tab !== 'chat' || (innerWidth < 900 && !document.body.classList.contains('sideopen'))) unread++;
+    if (tab !== 'chat' || !$('#side').getClientRects().length) unread++;
     if (S) { panel(); tabs(); bar(); }
   },
+  rtc: (d) => Voice.onsignal(d),
+  peer_reset: (d) => { Voice.reset(d.id); if (S) Voice.sync(S); },
   note: (d) => toast(d.text),
   fail(d) {
     toast(d.text);
@@ -123,7 +159,7 @@ const on = {
       if (d.code === 'need_name' && code) home(code);
     }
   },
-  fx(d) { Sfx.play(d.kind); if (splash[d.kind]) splash[d.kind](d); if (d.kind === 'oath') openDialog('oath'); },
+  fx(d) { Sfx.play(d.kind); if (d.kind === 'knock') toast(`${d.name} يحاول الدخول (${d.why})`); if (splash[d.kind] && (Prefs.ui.splash || d.kind === 'warn')) splash[d.kind](d); if (d.kind === 'oath') openDialog('oath'); },
   kicked: (d) => quit(`أُخرجت من القاعة: ${d.why}`),
   replaced: () => quit('فُتحت الجلسة من نافذة أخرى.')
 };
@@ -161,6 +197,10 @@ function home(code = (/^\/s\/([A-Za-z0-9]+)/.exec(location.pathname) || [])[1]) 
   $('#room').hidden = true;
   const el = $('#home');
   el.hidden = false;
+  if (waiting) {
+    el.innerHTML = `<div class="intro"><h1>${esc(waiting.court)}</h1><p>أنت على باب القاعة. وصل طلبك إلى القاضي، وتدخل فور موافقته.</p></div><div class="desk">${btn('cancel_wait', null, 'ألغِ الطلب', 'ghost')}</div>`;
+    return;
+  }
   const key = new URLSearchParams(location.search).get('k') || '';
   const seat = store.get('seat');
   const name = esc(store.get('name') || '');
@@ -170,7 +210,7 @@ function home(code = (/^\/s\/([A-Za-z0-9]+)/.exec(location.pathname) || [])[1]) 
   <div class="desk">${code
     ? `<form data-form="join"><h2>الدخول إلى الجلسة ${esc(code.toUpperCase())}</h2><input type="hidden" name="code" value="${esc(code)}"><input type="hidden" name="key" value="${esc(key)}">${me}<button class="solid wide">ادخل القاعة</button>${back}<button type="button" class="link" data-act="fresh">أريد فتح محكمة جديدة</button></form>`
     : `<form data-form="create"><h2>افتح محكمة، وأنت القاضي</h2>${me}<label>عنوان القضية<input name="title" maxlength="80" placeholder="قضية سرقة الشاحن"></label><label>التهمة<input name="charge" maxlength="160" placeholder="أخذ الشاحن ولم يُعِده منذ شهر"></label><button class="solid wide">افتح الجلسة</button></form>
-      <form data-form="code"><h2>عندك رمز؟</h2><label>رمز الجلسة<input name="code" required maxlength="5" minlength="5" autocapitalize="characters" autocomplete="off" dir="ltr" class="code"></label><button class="ghost wide">ادخل بالرمز</button>${back}</form>`}</div>`;
+      <form data-form="code"><h2>عندك رمز؟</h2><label>رمز الجلسة<input name="code" required maxlength="5" minlength="5" autocapitalize="characters" autocomplete="off" dir="ltr" class="code"></label><button class="ghost wide">ادخل بالرمز</button>${back}</form>`}</div><div class="foot">${btn('dlg', 'gear', 'إعدادات المايك والواجهة', 'link', 'data-kind="sound"')}</div>`;
 }
 
 // ------------------------------------------------------------------ القاعة
@@ -185,7 +225,13 @@ function render() {
   panel();
   bar();
   live();
-  document.title = `${S.title} | ${S.court}`;
+  const c = $('#check');
+  const ask = S.me.check || S.me.afk;
+  document.title = ask ? 'هل أنت هنا؟' : `${S.title} | ${S.court}`;
+  if (ask) {
+    paint(c, `<h2>هل أنت هنا؟</h2><p>${S.me.afk ? 'سجّلك الحارس AFK لأنك لم ترد، فسُحبت منك الكلمة.' : `يتفقّد الحارس الحضور. إذا لم ترد خلال <time data-end="${S.me.check}" data-free="1"></time> تُسجَّل AFK.`}</p>${btn('here', null, S.me.afk ? 'رجعت' : 'أنا هنا', 'solid wide')}`);
+    if (!c.open) c.showModal();
+  } else if (c.open) c.close();
   const d = $('#dlg');
   if (S.me.summon && !(d.open && d.dataset.kind === 'summoned')) openDialog('summoned');
   else if (!S.me.summon && d.dataset.kind === 'summoned' && d.open) d.close();
@@ -195,7 +241,7 @@ function top_() {
   const c = chief();
   paint($('#top'), `<div class="brand"><div><h1>${esc(S.court)}</h1><p>${esc(S.title)} <span>رقم ${esc(S.caseNo)}</span></p></div></div>
   <div class="tools"><b class="phase">${S.phase !== 'prep' && S.phase !== 'closed' ? '<i></i>' : ''}${PHASES[S.phase]}</b>
-  ${c ? btn('dlg', 'edit', 'القضية', 'ghost', 'data-kind="case"') : ''}${btn('dlg', 'summon', c ? 'استدعاء' : 'دعوة', c ? 'solid' : 'ghost', 'data-kind="invite"')}${btn('dlg', 'leave', 'خروج', 'ghost', 'data-kind="leave"')}</div>`);
+  ${c ? btn('dlg', 'edit', 'القضية', 'ghost', 'data-kind="case"') : ''}${btn('dlg', 'summon', c ? 'استدعاء' : 'دعوة', c ? 'solid' : 'ghost', 'data-kind="invite"')}${btn('dlg', 'gear', 'الإعدادات', 'ghost', 'data-kind="sound"')}${btn('dlg', 'leave', 'خروج', 'ghost', 'data-kind="leave"')}</div>`);
 }
 
 function nowLine() {
@@ -225,6 +271,7 @@ function nowLine() {
 
 function queue() {
   if (!chief()) return paint($('#queue'), '');
+  const door = S.waiting.map((w) => `<li class="door"><div class="face">${Art.pfp(w.look)}</div><p><b>${esc(w.name)}</b> يحاول الدخول<span>${esc(w.why)}، ${ROLES[w.role].label}</span></p><div>${btn('admit', null, 'وافق', 'yes', `data-id="${w.id}" data-v="1"`)}${btn('admit', null, 'ارفض', 'no', `data-id="${w.id}"`)}</div></li>`);
   const reqs = S.requests.map((r) => {
     const p = byId(r.by);
     if (!p) return '';
@@ -233,15 +280,15 @@ function queue() {
     return `<li><div class="face">${Art.pfp(p.look)}</div><p><b>${esc(p.name)}</b> ${what}${r.note ? `<span>${esc(r.note)}</span>` : ''}</p><div>${yes}${btn('req_no', null, 'لاحقًا', 'ghost', `data-id="${r.id}"`)}</div></li>`;
   });
   const ev = S.evidence.filter((e) => e.status === 'pending').map((e) => `<li><div class="face">${e.image ? `<img src="/e/${S.code}/${e.id}" alt="">` : icon('file')}</div><p><b>${esc(e.name)}</b> يقدّم دليلًا<span>${esc(e.title)}</span></p><div>${btn('see', null, 'عاين', 'ghost', `data-id="${e.id}"`)}${btn('ev_rule', null, 'اقبله', 'yes', `data-id="${e.id}" data-v="1"`)}${btn('ev_rule', null, 'ارفضه', 'no', `data-id="${e.id}"`)}</div></li>`);
-  paint($('#queue'), reqs.length + ev.length ? `<ul data-scroll>${reqs.concat(ev).join('')}</ul>` : '');
+  paint($('#queue'), door.length + reqs.length + ev.length ? `<ul data-scroll>${door.concat(reqs, ev).join('')}</ul>` : '');
 }
 
 function seat(p) {
   const badge = p.silenced ? `<i class="bad" title="مكتوم">${icon('quiet')}</i>` : p.hand ? `<i class="up" title="${HANDS[p.hand]}">${icon('hand')}</i>` : p.mic ? `<i title="المايك مفتوح">${icon('mic')}</i>` : '';
   const v = S.verdicts.findLast((x) => x.playerId === p.id);
-  return `<button type="button" class="seat ${p.role}${p.on ? '' : ' away'}${p.speak && !p.silenced ? ' can' : ''}" data-act="person" data-id="${p.id}" data-k="p${p.id}" data-num="${p.num}">
+  return `<button type="button" class="seat ${p.role}${p.on && !p.afk ? '' : ' away'}${p.speak && !p.silenced ? ' can' : ''}" data-act="person" data-id="${p.id}" data-k="p${p.id}" data-num="${p.num}">
     <span class="halo">${Art.pfp(p.look)}${badge}${v ? `<em class="stamp ${v.decision}">${v.label}</em>` : ''}</span>
-    <span class="plate"><b>${esc(p.name)}${p.id === S.me.id ? ' (أنت)' : ''}</b><small>${ROLES[p.role].label}${p.sworn ? '، أقسم' : ''}${p.summoned ? '، وصله استدعاء' : ''}${p.on ? '' : '، غائب'}</small></span></button>`;
+    <span class="plate"><b>${esc(p.name)}${p.id === S.me.id ? ' (أنت)' : ''}</b><small>${ROLES[p.role].label}${p.sworn ? '، أقسم' : ''}${p.summoned ? '، وصله استدعاء' : ''}${p.on ? (p.afk ? '، AFK' : '') : '، غير متصل'}</small></span></button>`;
 }
 function group(title, people, role) {
   const add = role && chief() && people.length < ROLES[role].max;
@@ -291,14 +338,14 @@ function panel() {
     const can = chief() || S.me.role === 'clerk';
     html = S.evidence.length ? S.evidence.map((e) => `<article class="ev">${e.image ? `<img src="/e/${S.code}/${e.id}" alt="" data-act="see" data-id="${e.id}">` : ''}<div><b>${e.no ? `رقم ${e.no}: ` : ''}${esc(e.title)}</b><small>${esc(e.name)}، ${ROLES[e.role].label}${{ pending: '، ينتظر القرار', rejected: '، مرفوض', accepted: '' }[e.status]}</small>${e.desc ? `<p>${esc(e.desc)}</p>` : ''}${can && e.status === 'accepted' ? (S.shown === e.id ? btn('hide_ev', null, 'أخفِه', 'ghost') : btn('show_ev', null, 'اعرضه في القاعة', 'ghost', `data-id="${e.id}"`)) : ''}</div></article>`).join('') : '<p class="none">لا أدلة مقبولة بعد.</p>';
   } else {
-    html = Object.keys(ROLES).map((r) => {
+    html = (chief() ? `<div class="two">${btn('roll', 'people', S.rolling ? 'التفقّد جارٍ' : 'تفقّد الحضور', 'ghost', S.rolling ? 'disabled' : '')}${btn('dlg', 'shield', 'الحارس', 'ghost', 'data-kind="guard"')}</div>` : '') + Object.keys(ROLES).map((r) => {
       const l = S.players.filter((p) => p.role === r);
-      return l.length ? `<h4>${ROLES[r].label}</h4>${l.map((p) => `<div class="pair"><button type="button" class="row${p.on ? '' : ' away'}" data-act="person" data-id="${p.id}" data-k="r${p.id}" data-num="${p.num}"><span class="face">${Art.pfp(p.look)}</span><b>${esc(p.name)}</b>${p.warnings ? `<small>إنذارات: ${p.warnings}</small>` : ''}${p.silenced ? icon('quiet') : p.hand ? icon('hand') : p.mic ? icon('mic') : ''}</button>${chief() && r !== 'judge' ? `<select data-change="setrole" data-id="${p.id}" aria-label="رتبة ${esc(p.name)}">${options(roleNames(), r)}</select>` : ''}</div>`).join('')}` : '';
+      return l.length ? `<h4>${ROLES[r].label}</h4>${l.map((p) => `<div class="pair"><button type="button" class="row${p.on && !p.afk ? '' : ' away'}" data-act="person" data-id="${p.id}" data-k="r${p.id}" data-num="${p.num}"><span class="face">${Art.pfp(p.look)}</span><span class="nm"><b>${esc(p.name)}</b><small>${[p.on ? (p.afk ? 'AFK' : '') : 'غير متصل', p.twin ? 'جهاز مشترك' : '', p.warnings ? `إنذارات: ${p.warnings}` : ''].filter(Boolean).join('، ')}</small></span>${p.silenced ? icon('quiet') : p.hand ? icon('hand') : p.mic ? icon('mic') : ''}${p.on ? `<i class="net n${p.net}" role="img" aria-label="${NET[p.net]}" title="${NET[p.net]}"></i>` : ''}</button>${chief() && r !== 'judge' ? `<select data-change="setrole" data-id="${p.id}" aria-label="رتبة ${esc(p.name)}">${options(roleNames(), r)}</select>` : ''}</div>`).join('')}` : '';
     }).join('');
   }
   paint(el, html);
   el.dataset.tab = tab;
-  if (stick && (tab === 'chat' || tab === 'log')) el.scrollTop = el.scrollHeight;
+  if (stick && (tab === 'chat' || tab === 'log')) el.scrollTo({ top: el.scrollHeight, behavior: 'instant' });
 }
 
 function bar() {
@@ -335,7 +382,7 @@ function live() {
   });
   document.querySelectorAll('[data-num]').forEach((e) => {
     const mine = e.dataset.id === S.me.id;
-    e.classList.toggle('talking', mine ? selfTalking : Voice.speaking(+e.dataset.num));
+    e.classList.toggle('talking', mine ? selfTalking : Voice.speaking(+e.dataset.num, e.dataset.id));
   });
 }
 setInterval(live, 150);
@@ -347,7 +394,14 @@ const options = (o, sel) => Object.entries(o).map(([k, l]) => `<option value="${
 const roleNames = (skip = []) => Object.fromEntries(Object.entries(ROLES).filter(([k]) => k !== 'judge' && !skip.includes(k)).map(([k, r]) => [k, r.label]));
 const linkOf = (role) => `${location.origin}/s/${S.code}${role ? `?k=${S.keys[role]}` : ''}`;
 
+const opened = {}; // ما يُنفَّذ بعد فتح نافذة معينة
 const dialogs = {
+  guard() {
+    const g = S.guard;
+    const box = (k, l) => `<label class="check"><input type="checkbox" data-guard="${k}"${g[k] ? ' checked' : ''}> ${l}</label>`;
+    return `<h2>الحارس</h2><p>يعمل وحده طوال الجلسة، وتُحفظ خياراتك فورًا.</p><div class="stack"><h3>الباب</h3>${box('device', 'حساب واحد لكل جهاز، وما زاد يحتاج موافقتك')}${box('everyone', 'كل من يدخل يحتاج موافقتك')}<p class="hint">من تطرده لا يعود من جهازه إلا بموافقتك. من يستعمل متصفحًا آخر أو وضعًا خفيًا يظهر كجهاز جديد.</p>
+    <h3>الحضور</h3>${field('اسأل «هل أنت هنا؟» بعد خمول', `<select data-guard="idle">${options({ 3: '3 دقائق', 5: '5 دقائق', 10: '10 دقائق', 20: '20 دقيقة', 0: 'لا تسأل' }, String(g.idle))}</select>`)}${box('kick', 'أخرج من يبقى AFK خمس دقائق')}<p class="hint">من لا يرد خلال 45 ثانية يُسجَّل AFK وتُسحب منه الكلمة، ولا يعطّل التصويت.</p></div>`;
+  },
   invite({ role } = {}) {
     if (!chief()) return `<h2>ادعُ أصحابك</h2><p>من يدخل بهذا الرابط يجلس مع الجمهور، والقاضي يعطيه دورًا.</p><div class="linkrow"><b>الجمهور</b>${btn('copy', 'copy', 'انسخ الرابط', 'solid')}</div><p class="codeline">رمز الجلسة <b dir="ltr">${S.code}</b></p>`;
     const present = S.players.filter((p) => p.role !== 'judge' && p.on);
@@ -387,8 +441,9 @@ const dialogs = {
     const d = `data-id="${p.id}"`;
     if (p.id === S.me.id) return `${head}${lookPicker()}<div class="acts">${btn('savelook', null, 'احفظ الشكل', 'solid')}</div>`;
     if (S.me.role === 'bailiff' && !['judge', 'associate', 'bailiff'].includes(p.role)) return `${head}<div class="grid">${btn('silence_one', null, p.silenced ? 'ألغِ الكتم' : 'اكتمه', 'ghost', `${d} data-v="${p.silenced ? '' : 1}"`)}</div>`;
-    if (!chief()) return head;
-    return `${head}<h3>الكلمة</h3><div class="grid">${p.floor ? btn('floor_off', null, 'اسحب الكلمة', 'no', d) : ''}${[[60, 'دقيقة'], [180, '3 دقائق'], [0, 'بلا وقت']].map(([s, l]) => btn('floor', null, l, 'yes', `${d} data-s="${s}"`)).join('')}${btn('floor', null, 'له وحده', 'ghost', `${d} data-s="0" data-solo="1"`)}</div>
+    const vol = `<label class="range"><span>صوته عندك أنت<output>${Voice.volume(p.id)}%</output></span><input type="range" min="0" max="100" step="5" value="${Voice.volume(p.id)}" data-volume="${p.id}"></label>`;
+    if (!chief()) return head + vol;
+    return `${head}${vol}<h3>الكلمة</h3><div class="grid">${p.floor ? btn('floor_off', null, 'اسحب الكلمة', 'no', d) : ''}${[[60, 'دقيقة'], [180, '3 دقائق'], [0, 'بلا وقت']].map(([s, l]) => btn('floor', null, l, 'yes', `${d} data-s="${s}"`)).join('')}${btn('floor', null, 'له وحده', 'ghost', `${d} data-s="0" data-solo="1"`)}</div>
     ${p.role === 'witness' ? `<h3>الشهادة</h3><div class="grid">${S.stand === p.id ? btn('stand', null, 'انتهت شهادته', 'ghost') : btn('stand', null, 'نادِه إلى المنصة', 'solid', d)}</div>` : ''}
     <h3>الدور</h3><form data-form="role"><input type="hidden" name="id" value="${p.id}"><select name="role" aria-label="الدور">${options(roleNames(), p.role)}</select><div class="acts"><button name="how" value="set" class="solid">عيّنه الآن</button><button name="how" value="summon" class="ghost">أرسل استدعاء</button></div></form>
     <h3>النظام</h3><div class="grid">${btn('silence_one', null, p.silenced ? 'ألغِ الكتم' : 'اكتمه', 'ghost', `${d} data-v="${p.silenced ? '' : 1}"`)}${btn('warn', null, p.warnings === 2 ? 'إنذار ثالث وإخراج' : 'وجّه إنذارًا', 'ghost', d)}${btn('kick', null, 'أخرجه من القاعة', 'no', d)}${btn('hand_over', null, 'سلّمه الرئاسة', 'ghost', d)}</div>`;
@@ -403,13 +458,17 @@ const dialogs = {
 let dlgArgs = {};
 function openDialog(kind, args = {}) {
   const d = $('#dlg');
+  if (Voice.testing) Voice.test(false);
   dlgArgs = args;
   d.dataset.kind = kind;
   const must = kind === 'summoned' || kind === 'oath';
   d.innerHTML = (must ? '' : `<button type="button" class="closex" data-act="close" aria-label="أغلق">${icon('x')}</button>`) + dialogs[kind](args);
   if (!d.open) d.showModal();
-  d.scrollTop = 0;
+  d.scrollTo({ top: 0, behavior: 'instant' });
+  if (opened[kind]) opened[kind]();
 }
+$('#dlg').addEventListener('close', () => { if (Voice.testing) Voice.test(false); });
+$('#check').addEventListener('cancel', (e) => e.preventDefault());
 $('#dlg').addEventListener('cancel', (e) => { if (['summoned', 'oath'].includes(e.target.dataset.kind)) e.preventDefault(); });
 $('#dlg').addEventListener('click', (e) => { if (e.target === e.currentTarget && !['summoned', 'oath'].includes(e.target.dataset.kind)) e.target.close(); });
 const close = () => $('#dlg').close();
@@ -437,7 +496,7 @@ async function toggleMic() {
   try {
     await Voice.unlock();
     await Voice.start();
-    if (!S) return Voice.stop();
+    if (!S || !Voice.on) return Voice.stop();
     wantMic = true;
     say('mic', { on: true });
     render();
@@ -451,6 +510,10 @@ const acts = {
   person: (d) => openDialog('person', d),
   see: (d) => openDialog('see', d),
   close,
+  here: () => say('here'),
+  roll: () => say('roll'),
+  admit: (d) => say('admit', { id: d.id, accept: !!d.v }),
+  cancel_wait() { const { code } = waiting; waiting = null; say('cancel_wait'); home(code); },
   tab(d) { tab = d.tab; if (tab === 'chat') unread = 0; tabs(); panel(); bar(); },
   side() { document.body.classList.toggle('sideopen'); if (document.body.classList.contains('sideopen')) acts.tab({ tab: 'chat' }); },
   mic: toggleMic,
@@ -503,6 +566,8 @@ document.addEventListener('click', (e) => {
 });
 document.addEventListener('change', (e) => {
   const kind = e.target.dataset.change;
+  const g = e.target.dataset.guard;
+  if (g) say('guard', { [g]: g === 'idle' ? +e.target.value : e.target.checked });
   if (kind === 'votekind') {
     $('#customopts').hidden = e.target.value !== 'custom';
     e.target.form.question.value = e.target.value === 'verdict' ? 'هل المتهم مذنب؟' : '';
@@ -556,12 +621,14 @@ document.addEventListener('submit', (e) => {
 });
 
 Voice.onframe = (bytes) => { if (ws && ws.readyState === 1 && ws.bufferedAmount < 32_000) ws.send(bytes); };
-Voice.onlevel = (t) => { selfTalking = t; };
+Voice.signal = (to, data) => { if (ws && ws.readyState === 1) say('rtc', { to, data }); };
+Voice.relay = (to, on) => { if (ws && ws.readyState === 1) say('relay', { to, on }); };
+Voice.onlevel = (t) => { selfTalking = t; if (t) active(true); };
 
 // ------------------------------------------------------------------ البداية
 
 const saved = store.get('session', sessionStorage);
 if (saved && location.pathname.toUpperCase() === `/S/${saved.code}`) {
   session = saved;
-  connect(() => say('join', saved));
+  connect(() => say('join', { ...saved, device: Prefs.device }));
 } else home();

@@ -6,9 +6,10 @@ const court = require('../src/court');
 const Adpcm = require('../public/js/adpcm');
 const { server, wss } = require('../server');
 
+const dev = (n) => String(n).padStart(32, '0');
 function setup(...roles) {
-  const { room, player: judge } = court.createRoom({ name: 'القاضي', title: 'قضية' });
-  const people = roles.map((role, i) => court.joinRoom({ code: room.code, name: `شخص${i}`, key: room.keys[role] }).player);
+  const { room, player: judge } = court.createRoom({ name: 'القاضي', title: 'قضية', device: dev(0) });
+  const people = roles.map((role, i) => court.joinRoom({ code: room.code, name: `شخص${i}`, key: room.keys[role], device: dev(i + 1) }).player);
   return { room, judge, people };
 }
 const go = (room, p, type, d = {}) => court.act(room, p, type, d);
@@ -112,6 +113,48 @@ test('قضية جديدة في الروم نفسه تصفّر القضية وت�
   assert.deepEqual([judge.role, law.role, def.role], ['judge', 'audience', 'audience']);
 });
 
+test('الحارس: جهاز واحد لكل حساب، والمطرود لا يعود إلا بموافقة', () => {
+  const { room, judge, people: [a] } = setup('witness');
+  const twin = { code: room.code, name: 'ثاني', device: dev(1) };
+  assert.ok(court.joinRoom({ ...twin, look: 'x' }).waiting);
+  assert.ok(Number.isInteger(room.waiting[0].look), 'صورة غير صالحة لا تصل إلى القاضي');
+  assert.ok(go(room, a, 'admit', { id: room.waiting[0].id, accept: true }).error, 'الموافقة للرئيس وحده');
+  go(room, judge, 'admit', { id: room.waiting[0].id, accept: false });
+  assert.deepEqual([room.waiting.length, room.players.length], [0, 2]);
+  go(room, judge, 'guard', { device: false });
+  assert.ok(court.joinRoom(twin).player);
+  go(room, judge, 'kick', { id: a.id });
+  assert.ok(court.joinRoom({ code: room.code, name: 'متنكر', device: dev(1) }).waiting);
+  go(room, judge, 'guard', { everyone: true });
+  assert.ok(court.joinRoom({ code: room.code, name: 'جديد', device: dev(9) }).waiting);
+  court.disconnect(room, room.players[1]);
+  assert.ok(court.joinRoom(twin).returned, 'صاحب المقعد يعود إليه من جهازه');
+});
+
+test('الحارس: من لا يرد يصبح AFK ويترك الكلمة والتصويت، والتفقّد يعدّ الحاضرين', () => {
+  const { room, judge, people: [a, b] } = setup('witness', 'juror');
+  go(room, judge, 'phase', { phase: 'opening' });
+  go(room, judge, 'floor', { id: a.id });
+  go(room, judge, 'vote_open', { kind: 'motion', question: 'س', who: 'all' });
+  a.seenAt -= 11 * 60_000;
+  court.tick(room);
+  assert.ok(a.check, 'يُسأل أولًا');
+  assert.equal(court.canSpeak(room, a), true);
+  a.check = 1;
+  court.tick(room);
+  assert.ok(a.afk);
+  assert.deepEqual([court.canSpeak(room, a), room.floor.has(a.id), room.vote.voters.includes(a.id)], [false, false, false]);
+  go(room, a, 'here');
+  assert.equal(a.afk, 0);
+  assert.ok(go(room, judge, 'roll').ok);
+  go(room, a, 'alive', { talk: true });
+  b.check = 1;
+  room.out.length = 0;
+  court.tick(room);
+  assert.equal(room.roll, null);
+  assert.ok(room.out.some((o) => o.type === 'note' && o.payload.text.includes(b.name) && !o.payload.text.includes(a.name)));
+});
+
 test('ثلاثة إنذارات تخرج صاحبها، وغياب الرئيس ينقل الرئاسة', () => {
   const { room, judge, people: [a, b] } = setup('audience', 'associate');
   for (let i = 0; i < 3; i++) go(room, judge, 'warn', { id: a.id });
@@ -150,9 +193,14 @@ test('الخادم لا يمرر صوت من لا يملك الكلمة', async 
   const [j, a, b] = await Promise.all([connect(), connect(), connect()]);
   j.say('create', { name: 'رئيس' });
   await wait();
-  a.say('join', { code: j.code, name: 'أ' });
-  b.say('join', { code: j.code, name: 'ب' });
+  a.say('join', { code: j.code, name: 'أ', device: dev(1) });
+  b.say('join', { code: j.code, name: 'ب', device: dev(2) });
   a.say('mic', { on: true });
+  await wait();
+  a.send(Buffer.alloc(324));
+  await wait();
+  assert.equal(j.frames + b.frames, 0, 'لا تمرير إلا لمن طُلب له');
+  for (const p of a.state.players) if (p.id !== a.state.me.id) a.say('relay', { to: p.id, on: true });
   await wait();
   a.send(Buffer.alloc(324));
   await wait();
@@ -167,6 +215,23 @@ test('الخادم لا يمرر صوت من لا يملك الكلمة', async 
   a.send(Buffer.alloc(324));
   await wait();
   assert.deepEqual([j.frames, b.frames], [2, 2]);
+  // نفس الجهاز يقف على الباب حتى يقرر القاضي
+  const c = await connect();
+  c.say('join', { code: j.code, name: 'ثالث', device: dev(2) });
+  await wait();
+  assert.equal(c.code, undefined);
+  assert.equal(a.state.waiting.length, 0, 'لا يرى الطلب إلا القاضي');
+  assert.equal(j.state.waiting[0].why, 'نفس جهاز ب');
+  j.say('admit', { id: j.state.waiting[0].id, accept: true });
+  await wait();
+  assert.equal(c.code, j.code);
+  assert.equal(j.state.players.length, 4);
+  const e = await connect();
+  e.say('join', { code: j.code, name: 'رابع', device: dev(2) });
+  await wait();
+  e.terminate();
+  await wait();
+  assert.equal(j.state.waiting.length, 0, 'من انصرف يختفي طلبه');
   wss.clients.forEach((c) => c.terminate());
   await new Promise((r) => server.close(r));
 });

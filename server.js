@@ -11,7 +11,7 @@ const PORT = Number(process.env.PORT || 7870);
 const PUBLIC = path.join(__dirname, 'public');
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
-  '.svg': 'image/svg+xml', '.png': 'image/png', '.txt': 'text/plain; charset=utf-8', '.xml': 'application/xml; charset=utf-8', '.json': 'application/json'
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.txt': 'text/plain; charset=utf-8', '.xml': 'application/xml; charset=utf-8', '.json': 'application/json', '.wasm': 'application/wasm'
 };
 const { ROLES, PHASES, OBJECTIONS, HANDS, DECISIONS } = court;
 const CATALOG = `window.CATALOG=${JSON.stringify({ ROLES, PHASES, OBJECTIONS, HANDS, DECISIONS })};`;
@@ -55,6 +55,7 @@ const server = http.createServer((req, res) => {
 // ------------------------------------------------------------------ الاتصالات
 
 const sockets = new Map(); // code -> Map(playerId -> ws)
+const door = new Map(); // رقم طلب الدخول -> ws ينتظر موافقة القاضي
 const socketsOf = (room) => sockets.get(room.code) || new Map();
 const tell = (ws, type, payload) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type, payload })); };
 
@@ -62,6 +63,15 @@ const tell = (ws, type, payload) => { if (ws && ws.readyState === 1) ws.send(JSO
 function flush(room, stateChanged) {
   const map = socketsOf(room);
   for (const { type, payload, only } of room.out.splice(0)) {
+    if (type === '_door') {
+      const ws = door.get(payload.id);
+      door.delete(payload.id);
+      if (ws) ws.waiting = null;
+      if (!payload.player) tell(ws, 'refused', { text: payload.text });
+      else if (ws && ws.readyState === 1) attach(ws, room, payload.player);
+      else court.leave(room, payload.player);
+      continue;
+    }
     if (typeof only === 'string') {
       const ws = map.get(only);
       tell(ws, type, payload);
@@ -76,6 +86,8 @@ function flush(room, stateChanged) {
 function attach(ws, room, player) {
   if (!sockets.has(room.code)) sockets.set(room.code, new Map());
   const map = sockets.get(room.code);
+  ws.relay = new Set();
+  for (const [id, other] of map) if (id !== player.id) { other.relay.delete(player.id); tell(other, 'peer_reset', { id: player.id }); }
   const old = map.get(player.id);
   if (old && old !== ws) { old.room = old.player = null; tell(old, 'replaced', {}); old.close(4000); }
   map.set(player.id, ws);
@@ -85,6 +97,14 @@ function attach(ws, room, player) {
   room.out = room.out.filter((o) => o.type !== 'log'); // السجل كله يصله في history
   tell(ws, 'history', court.history(room, player));
   for (const [id, other] of map) if (id !== player.id) tell(other, 'log', room.log.at(-1));
+  flush(room, true);
+}
+function leaveDoor(ws) {
+  if (!ws.waiting) return;
+  const { room, id } = ws.waiting;
+  ws.waiting = null;
+  door.delete(id);
+  court.cancelWait(room, id);
   flush(room, true);
 }
 function detach(ws) {
@@ -120,7 +140,7 @@ function relayVoice(ws, data) {
   frame.writeUInt16LE(player.num & 0xffff, 0);
   data.copy(frame, 2);
   for (const other of socketsOf(room).values()) {
-    if (other !== ws && other.readyState === 1 && other.bufferedAmount < 48_000 && court.canHear(room, other.player)) other.send(frame);
+    if (other !== ws && ws.relay.has(other.player.id) && other.readyState === 1 && other.bufferedAmount < 48_000 && court.canHear(room, other.player)) other.send(frame);
   }
 }
 
@@ -128,10 +148,19 @@ function onMessage(ws, raw) {
   const msg = JSON.parse(raw.toString());
   if (!msg || typeof msg.type !== 'string') return;
   const d = msg.payload && typeof msg.payload === 'object' ? msg.payload : {};
+  if (msg.type === 'beat') return tell(ws, 'beat', {});
+  if (msg.type === 'cancel_wait') return leaveDoor(ws);
   if (msg.type === 'create' || msg.type === 'join') {
+    leaveDoor(ws);
     const r = msg.type === 'create' ? court.createRoom(d) : court.joinRoom(d);
     if (r.error) return tell(ws, 'fail', { text: r.error, code: r.code });
     if (ws.room) { const at = detach(ws); if (at && at.player !== r.player) { court.leave(at.room, at.player); flush(at.room, true); } }
+    if (r.waiting) {
+      ws.waiting = { room: r.room, id: r.waiting };
+      door.set(r.waiting, ws);
+      tell(ws, 'waiting', { code: r.room.code, court: r.room.court });
+      return flush(r.room, true);
+    }
     return attach(ws, r.room, r.player);
   }
   const { room, player } = ws;
@@ -141,6 +170,9 @@ function onMessage(ws, raw) {
     court.leave(room, player);
     return flush(room, true);
   }
+  // تعارف جهازين لاتصال الصوت المباشر: نمرر الرسالة كما هي داخل القاعة نفسها فقط
+  if (msg.type === 'rtc') return tell(socketsOf(room).get(d.to), 'rtc', { from: player.id, data: d.data && typeof d.data === 'object' ? d.data : {} });
+  if (msg.type === 'relay') { if (d.on === true && socketsOf(room).has(d.to)) ws.relay.add(d.to); else ws.relay.delete(d.to); return; }
   const r = court.act(room, player, msg.type, d);
   if (r && r.error) tell(ws, 'fail', { text: r.error });
   flush(room, !!(r && r.ok));
@@ -149,22 +181,30 @@ function onMessage(ws, raw) {
 const wss = new WebSocketServer({ server, maxPayload: 700 * 1024 });
 wss.on('connection', (ws) => {
   if (wss.clients.size > 1500) return ws.close(1013);
-  ws.alive = true;
+  ws.pongAt = ws.pingAt = Date.now();
+  ws.waiting = null;
   ws.room = ws.player = null;
+  ws.relay = new Set();
+  const rtcOk = bucket(600, 60);
   const textOk = bucket(30, 6);
   const voiceOk = bucket(60, 30);
   ws.on('error', () => ws.terminate());
-  ws.on('pong', () => { ws.alive = true; });
+  ws.on('pong', () => {
+    ws.pongAt = Date.now();
+    const rtt = ws.pongAt - ws.pingAt;
+    setNet(ws, rtt < 180 ? 0 : rtt < 450 ? 1 : 2);
+  });
   ws.on('message', (raw, isBinary) => {
     try {
       if (isBinary) { if (voiceOk()) relayVoice(ws, raw); return; }
-      if (!textOk()) return;
+      if (!(/^\{"type":"(rtc|relay)"/.test(raw.toString('utf8', 0, 20)) ? raw.length < 16_000 && rtcOk() : textOk())) return;
       onMessage(ws, raw);
     } catch (e) {
       if (!(e instanceof SyntaxError)) console.error('WS', e);
     }
   });
   ws.on('close', () => {
+    leaveDoor(ws);
     const at = detach(ws);
     if (!at) return;
     court.disconnect(at.room, at.player);
@@ -172,9 +212,23 @@ wss.on('connection', (ws) => {
   });
 });
 
+/** جودة اتصال الشخص كما يراها الخادم: 0 جيدة، 1 متوسطة، 2 ضعيفة. */
+function setNet(ws, net) {
+  if (!ws.player || ws.player.net === net) return;
+  ws.player.net = net;
+  flush(ws.room, true);
+}
+
 const timers = [
   setInterval(() => { for (const room of court.rooms.values()) { const c = court.tick(room); if (c || room.out.length) flush(room, c); } }, 1000),
-  setInterval(() => wss.clients.forEach((ws) => { if (!ws.alive) return ws.terminate(); ws.alive = false; ws.ping(); }), 25_000),
+  // نبض كل 8 ثوانٍ: من لا يرد 24 ثانية يُعد أوفلاين فعلًا، ولو بقي اتصاله مفتوحًا شكليًا
+  setInterval(() => wss.clients.forEach((ws) => {
+    const quiet = Date.now() - ws.pongAt;
+    if (quiet > 24_000) return ws.terminate();
+    if (quiet > 12_000) setNet(ws, 2);
+    ws.pingAt = Date.now();
+    ws.ping();
+  }), 8000),
   setInterval(court.sweep, 5 * 60_000)
 ];
 server.on('close', () => timers.forEach(clearInterval));

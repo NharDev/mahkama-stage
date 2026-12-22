@@ -61,6 +61,10 @@ const MAX_ROOMS = 500;
 const PRESIDENT_GRACE = 90_000;
 const SEAT_GRACE = 10 * 60_000;
 const MAX_IMAGE = 400 * 1024;
+const CHECK_MS = 45_000; // مهلة الرد على «هل أنت هنا؟»
+const GONE_MS = 15_000; // انقطاع أطول من هذا يُحسب غيابًا
+const WAIT_MS = 3 * 60_000; // أطول انتظار على الباب
+const AFK_KICK_MS = 5 * 60_000;
 
 const rooms = new Map();
 const now = () => Date.now();
@@ -78,10 +82,13 @@ function newCode() {
 }
 const newKeys = () => Object.fromEntries(Object.keys(ROLES).filter((r) => r !== 'judge').map((r) => [r, uid(5)]));
 
+const lookOf = (n) => (Number.isInteger(n) && n >= 0 && n < 1e6 ? n : crypto.randomInt(1e5));
+
 function addPlayer(room, name, look, role) {
   const p = {
     id: uid(5), num: room.nextNum++, token: uid(16), name, role,
-    look: Number.isInteger(look) && look >= 0 && look < 1e6 ? look : crypto.randomInt(1e5),
+    look: lookOf(look),
+    device: '', seenAt: now(), check: 0, afk: 0, gone: false, net: 0,
     connected: true, goneAt: 0, mic: false, silenced: false, warnings: 0, sworn: false, summon: null, objectAt: 0
   };
   room.players.push(p);
@@ -103,12 +110,39 @@ function createRoom(d) {
     openFloor: false, silence: false, pausedAt: 0, floor: new Map(),
     stand: null, requests: [], objection: null, evidence: [], shown: null,
     vote: null, votes: [], verdicts: [], log: [], chat: [],
+    // الحارس: حساب واحد لكل جهاز، موافقة على كل دخول، دقائق الخمول قبل السؤال، إخراج من يبقى AFK
+    guard: { device: true, everyone: false, idle: 10, kick: false }, waiting: [], barred: new Set(), roll: null,
     activeAt: now(), out: []
   };
   rooms.set(room.code, room);
   const player = addPlayer(room, name, d.look, 'judge');
+  player.device = deviceOf(d);
   log(room, 'court', `فُتحت القاعة برئاسة ${name}`);
   return { room, player };
+}
+
+const deviceOf = (d) => (/^[a-f0-9]{32}$/.test(d.device) ? d.device : '');
+
+/** هل يمكن أن يجلس صاحب هذا الطلب الآن، وفي أي دور؟ */
+function seatFor(room, d) {
+  let role = 'audience';
+  const invited = d.key && Object.keys(room.keys).find((r) => room.keys[r] === d.key);
+  if (room.locked && !invited) return err('أبواب القاعة مغلقة، والدخول برابط استدعاء فقط.');
+  if (invited && countRole(room, invited) < ROLES[invited].max) role = invited;
+  if (countRole(room, role) >= ROLES[role].max) return err('القاعة ممتلئة.');
+  if (room.players.some((p) => p.name === d.name)) return err('هذا الاسم مستخدم في القاعة، اختر اسمًا آخر.');
+  return { role };
+}
+function sit(room, d, role) {
+  const player = addPlayer(room, d.name, d.look, role);
+  player.device = d.device;
+  log(room, 'join', `دخل ${d.name} القاعة: ${ROLES[role].label}`);
+  return player;
+}
+function comeBack(room, p) {
+  Object.assign(p, { connected: true, goneAt: 0, gone: false, net: 0 });
+  here(p);
+  return { room, player: p, returned: true };
 }
 
 function joinRoom(d) {
@@ -116,23 +150,30 @@ function joinRoom(d) {
   if (!room) return { error: 'لا توجد محكمة بهذا الرمز.', code: 'no_room' };
   if (d.token) {
     const back = room.players.find((p) => p.token === d.token);
-    if (back) {
-      back.connected = true;
-      back.goneAt = 0;
-      return { room, player: back, returned: true };
-    }
+    if (back) return comeBack(room, back);
   }
   const name = clean(d.name, 24);
   if (!name) return { error: 'اكتب اسمك أولًا.', code: 'need_name' };
-  let role = 'audience';
-  const invited = d.key && Object.keys(room.keys).find((r) => room.keys[r] === d.key);
-  if (room.locked && !invited) return err('أبواب القاعة مغلقة، والدخول برابط استدعاء فقط.');
-  if (invited && countRole(room, invited) < ROLES[invited].max) role = invited;
-  if (countRole(room, role) >= ROLES[role].max) return err('القاعة ممتلئة.');
-  if (room.players.some((p) => p.name === name)) return err('هذا الاسم مستخدم في القاعة، اختر اسمًا آخر.');
-  const player = addPlayer(room, name, d.look, role);
-  log(room, 'join', `دخل ${name} القاعة: ${ROLES[role].label}`);
-  return { room, player };
+  const device = deviceOf(d);
+  const twins = device ? room.players.filter((p) => p.device === device) : [];
+  // نفس الجهاز ونفس الاسم والمقعد فارغ: هو نفسه عاد
+  const mine = twins.find((p) => !p.connected && p.name === name);
+  if (mine) return comeBack(room, mine);
+  const ask = { name, look: lookOf(d.look), key: d.key, device };
+  const s = seatFor(room, ask);
+  if (s.error) return s;
+  let why = '';
+  if (device && room.barred.has(device)) why = 'أُخرج من هذه القاعة سابقًا';
+  else if (room.guard.device && twins.length) why = `نفس جهاز ${twins[0].name}`;
+  else if (room.guard.device && !device) why = 'جهازه غير معروف';
+  else if (room.guard.everyone) why = 'الدخول بموافقتك';
+  if (!why) return { room, player: sit(room, ask, s.role) };
+  if (room.waiting.length >= 20 || (device && room.waiting.filter((w) => w.device === device).length >= 2)) return err('طلبات الدخول كثيرة الآن، انتظر رد القاضي.');
+  const w = { ...ask, id: uid(5), role: s.role, why, at: now() };
+  room.waiting.push(w);
+  const chief = president(room);
+  if (chief) emit(room, 'fx', { kind: 'knock', name, why }, chief.id);
+  return { room, waiting: w.id };
 }
 
 const countRole = (room, role) => room.players.filter((p) => p.role === role).length;
@@ -152,12 +193,75 @@ function log(room, kind, text) {
 }
 const history = (room, p) => ({ log: room.log, chat: room.chat.filter((m) => CHANNELS[m.ch](p)) });
 
+// ------------------------------------------------------------------ الحارس
+
+function here(p) { p.seenAt = now(); p.check = 0; p.afk = 0; }
+
+/** غائب أو لا يرد: لا يحجز الكلمة ولا الطابور ولا يعطّل اعتراضًا أو تصويتًا. */
+function standAside(room, p) {
+  if (p.role !== 'judge') room.floor.delete(p.id);
+  room.requests = room.requests.filter((r) => r.by !== p.id);
+  if (room.objection && room.objection.by === p.id) { room.objection = null; syncPause(room); }
+  if (room.vote) {
+    room.vote.voters = room.vote.voters.filter((id) => id !== p.id || room.vote.ballots.has(id));
+    maybeCloseVote(room);
+  }
+}
+function askHere(room, p) {
+  p.check = now() + CHECK_MS;
+  emit(room, 'fx', { kind: 'check' }, p.id);
+}
+function refuse(room, w, text) {
+  room.waiting = room.waiting.filter((x) => x !== w);
+  emit(room, '_door', { id: w.id, text });
+}
+function cancelWait(room, id) { room.waiting = room.waiting.filter((w) => w.id !== id); }
+
+function patrol(room, t) {
+  let changed = false;
+  for (const w of [...room.waiting]) if (t - w.at > WAIT_MS) { refuse(room, w, 'لم يرد القاضي على طلبك. جرّب مرة ثانية.'); changed = true; }
+  for (const p of [...room.players]) {
+    if (!p.connected) {
+      if (!p.gone && t - p.goneAt > GONE_MS) {
+        p.gone = true;
+        standAside(room, p);
+        log(room, 'guard', `${p.name} غير متصل`);
+        changed = true;
+      }
+    } else if (p.check && t >= p.check) {
+      p.check = 0;
+      p.afk = t;
+      standAside(room, p);
+      log(room, 'guard', `${p.name} لا يرد (AFK)`);
+      changed = true;
+    } else if (!p.check && !p.afk && room.guard.idle && t - p.seenAt > room.guard.idle * 60_000) {
+      askHere(room, p);
+      changed = true;
+    } else if (p.afk && room.guard.kick && p.role !== 'judge' && t - p.afk > AFK_KICK_MS) {
+      expel(room, p, 'بقي AFK', false);
+      changed = true;
+    }
+  }
+  if (room.roll) {
+    const list = room.roll.map((id) => byId(room, id)).filter(Boolean);
+    if (!list.some((p) => p.connected && p.check)) {
+      const absent = list.filter((p) => !p.connected || p.afk).map((p) => p.name);
+      room.roll = null;
+      log(room, 'guard', `انتهى التفقّد: ردّ ${list.length - absent.length} من ${list.length}${absent.length ? `. لم يرد: ${absent.join('، ')}` : ''}`);
+      const chief = president(room);
+      if (chief) emit(room, 'note', { text: absent.length ? `لم يرد: ${absent.join('، ')}` : 'كل الحاضرين ردّوا.' }, chief.id);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 // ------------------------------------------------------------------ من يتكلم ومن يسمع
 
 function canSpeak(room, p) {
   if (!p || !p.connected) return false;
   if (p.role === 'judge') return true;
-  if (p.silenced || room.silence) return false;
+  if (p.silenced || p.afk || room.silence) return false;
   if (room.objection) return room.objection.by === p.id;
   if (room.phase === 'deliberation') return PANEL.has(p.role);
   if (FREE_PHASES.has(room.phase) || room.openFloor || p.role === 'associate') return true;
@@ -233,7 +337,10 @@ function removePlayer(room, p) {
     const next = successor(room);
     if (next) handOver(room, next, 'غاب الرئيس');
   }
-  if (!room.players.length) rooms.delete(room.code);
+  if (!room.players.length) {
+    for (const w of [...room.waiting]) refuse(room, w, 'انتهت الجلسة.');
+    rooms.delete(room.code);
+  }
 }
 function successor(room) {
   const here = room.players.filter((p) => p.connected && p.role !== 'judge');
@@ -332,6 +439,33 @@ const presidentActs = {
   lock(room, p, d) {
     room.locked = d.on === true;
     log(room, 'court', room.locked ? 'أُغلقت أبواب القاعة' : 'فُتحت أبواب القاعة');
+    return OK;
+  },
+  guard(room, p, d) {
+    const g = room.guard;
+    for (const k of ['device', 'everyone', 'kick']) if (typeof d[k] === 'boolean') g[k] = d[k];
+    if ([0, 3, 5, 10, 20].includes(d.idle)) g.idle = d.idle;
+    return OK;
+  },
+  admit(room, p, d) {
+    const w = room.waiting.find((x) => x.id === d.id);
+    if (!w) return null;
+    if (d.accept !== true) { refuse(room, w, 'لم يوافق القاضي على دخولك.'); return OK; }
+    const s = seatFor(room, w);
+    if (s.error) { refuse(room, w, s.error); return s; }
+    room.waiting = room.waiting.filter((x) => x !== w);
+    room.barred.delete(w.device);
+    emit(room, '_door', { id: w.id, player: sit(room, w, s.role) });
+    return OK;
+  },
+  /** تفقّد: يُسأل كل حاضر «هل أنت هنا؟»، ومن لا يرد يُسجَّل AFK. */
+  roll(room) {
+    if (room.roll) return err('التفقّد جارٍ الآن.');
+    const list = room.players.filter((x) => x.role !== 'judge');
+    if (!list.length) return err('لا أحد في القاعة غيرك.');
+    list.filter((x) => x.connected && !x.afk).forEach((x) => askHere(room, x));
+    room.roll = list.map((x) => x.id);
+    log(room, 'guard', 'بدأ الرئيس تفقّد الحضور');
     return OK;
   },
   new_keys(room) {
@@ -545,7 +679,8 @@ function showEvidence(room, d) {
   room.shown = e.id;
   return OK;
 }
-function expel(room, t, why) {
+function expel(room, t, why, bar = true) {
+  if (bar && t.device) room.barred.add(t.device);
   log(room, 'warn', `أُخرج ${t.name} من القاعة (${why})`);
   emit(room, 'kicked', { why }, t.id);
   removePlayer(room, t);
@@ -555,6 +690,18 @@ function expel(room, t, why) {
 // ------------------------------------------------------------------ أوامر الجميع
 
 const playerActs = {
+  /** حركة على الجهاز. الكلام في المايك يكفي وحده جوابًا على سؤال الحارس. */
+  alive(room, p, d) {
+    if (d.talk !== true || !(p.check || p.afk)) return null;
+    here(p);
+    return OK;
+  },
+  here(room, p) {
+    if (!p.check && !p.afk) return null;
+    if (p.afk) log(room, 'guard', `عاد ${p.name}`);
+    here(p);
+    return OK;
+  },
   mic(room, p, d) {
     if (p.mic === (d.on === true)) return null;
     p.mic = d.on === true;
@@ -668,6 +815,7 @@ const helperActs = {
 
 function act(room, p, type, d) {
   room.activeAt = now();
+  p.seenAt = now();
   if (has(playerActs, type)) return playerActs[type](room, p, d);
   if (!has(presidentActs, type)) return null;
   if (p.role === 'judge') return presidentActs[type](room, p, d);
@@ -679,6 +827,8 @@ function disconnect(room, p) {
   p.connected = false;
   p.goneAt = now();
   p.mic = false;
+  p.check = 0;
+  p.afk = 0;
   // صاحب اعتراض انقطع لا يوقف الجلسة
   if (room.objection && room.objection.by === p.id) { room.objection = null; syncPause(room); }
 }
@@ -690,7 +840,7 @@ function leave(room, p) {
 /** نبضة كل ثانية. ترجع true إذا تغيرت الحالة. */
 function tick(room) {
   const t = now();
-  let changed = false;
+  let changed = patrol(room, t);
   if (!room.pausedAt) {
     for (const [id, f] of room.floor) {
       if (f.endsAt && f.endsAt <= t) {
@@ -724,16 +874,19 @@ function view(room, me) {
     players: room.players.map((p) => ({
       id: p.id, num: p.num, name: p.name, role: p.role, look: p.look, on: p.connected, mic: p.mic,
       speak: canSpeak(room, p), floor: room.floor.get(p.id) || null, silenced: p.silenced, warnings: p.warnings,
+      afk: !!p.afk, net: p.net, twin: isChief && !!p.device && room.players.some((x) => x !== p && x.device === p.device),
       sworn: p.sworn, summoned: !!p.summon, hand: (room.requests.find((r) => r.by === p.id) || {}).kind || null
     })),
     requests: isChief ? room.requests : [],
+    guard: isChief ? room.guard : null, rolling: isChief && !!room.roll,
+    waiting: isChief ? room.waiting.map((w) => ({ id: w.id, name: w.name, look: w.look, role: w.role, why: w.why })) : [],
     evidence: room.evidence
       .filter((e) => e.status === 'accepted' || isChief || e.by === me.id)
       .map((e) => ({ id: e.id, name: e.name, role: e.role, title: e.title, desc: e.desc, status: e.status, no: e.no, at: e.at, image: !!e.image })),
     vote: v && { id: v.id, kind: v.kind, question: v.question, options: v.options, secret: v.secret, rule: v.rule, who: v.who, endsAt: v.endsAt, cast: v.ballots.size, total: v.voters.length },
     votes: room.votes, verdicts: room.verdicts, keys: isChief ? room.keys : null,
     me: {
-      id: me.id, role: me.role, summon: me.summon, speak: canSpeak(room, me), object: canObject(room, me),
+      id: me.id, role: me.role, summon: me.summon, check: me.check, afk: !!me.afk, speak: canSpeak(room, me), object: canObject(room, me),
       hear: canHear(room, me), channels: Object.keys(CHANNELS).filter((c) => CHANNELS[c](me)),
       canVote: !!v && v.voters.includes(me.id), ballot: v && v.ballots.has(me.id) ? v.ballots.get(me.id) : null
     }
@@ -747,4 +900,4 @@ function sweep() {
   }
 }
 
-module.exports = { rooms, ROLES, PHASES, OBJECTIONS, HANDS, DECISIONS, createRoom, joinRoom, act, disconnect, leave, tick, view, history, canSpeak, canHear, sweep };
+module.exports = { rooms, ROLES, PHASES, OBJECTIONS, HANDS, DECISIONS, createRoom, joinRoom, cancelWait, act, disconnect, leave, tick, view, history, canSpeak, canHear, sweep };
